@@ -36,10 +36,22 @@
 * in order to avoid rounding errors at high distances I would suggest setting the position with Entity:InfMap_SetPos and setting the chunk it is in
 
 
+### Coordinates and physics
+
+`InfMap.chunk_size` is a half-width. At its default value of 10,000, each local axis lies in `[-10000, 10000)`. Adjacent chunk origins are 20,000 units apart. World X = 10,000 therefore becomes local X = −10,000 in chunk 1. Server positions are absolute. Client positions are relative to the local player's chunk. Wait for `LocalPlayer().CHUNK_OFFSET` before converting them.
+
+Use `InfMap.defer_chunk_update(ent, chunk)` inside physics callbacks. This schedules the entire chunk change after simulation. Multiple requests for the same entity use its latest chunk. Outside a physics callback, use `InfMap.prop_update_chunk` directly. Both functions update membership without translating the entity.
+
+### Map settings and Wiremod
+
+On `gm_infmap`, the archived server setting `infmap_legacy_planets` is read when the map loads. Use `1` for the original planet layout or `0` for the new seeds and all nine planet types. Change the setting before loading the map or reload it afterward.
+
+Wiremod's `getInfMapHeight(vector pos)` samples the terrain at the world X and Y coordinates in `pos`. It raises an E2 error on maps without a height function and returns 0 in non-strict mode.
+
 ## Functions
 `InfMap.prop_update_chunk(Entity ent, Vector chunkpos)->[]`
 * Description
-	- Updates an entities chunk, does not *physically* move it
+	- Updates an entity’s chunk while preserving its local position
 * Arguments
 	- Entity ent: The entity to have chunk changed
 	- Vector chunkpos: The new chunk it will be in
@@ -53,7 +65,7 @@
 	- Kind of like modulo, but for position
 * Arguments
 	- Vector pos: The position
-	- Number chunksize: The size of the chunk that the position will be "wrapped" (Default = 10,000)
+	- Number chunksize: Optional half-width, defaulting to `InfMap.chunk_size`
 * Returns
 	- Vector wrappedpos: The moduloed position
 	- Vector deltachunk: How many chunks the position "crossed"
@@ -117,24 +129,14 @@
 	- Can also be considered a point box intersection function
 * Arguments
 	- Vector pos: Local position
-	- Number chunksize: Optional custom size for the box, extends from -x to x
+	- Number chunksize: Optional half-width. The lower bound is inclusive and the upper bound is exclusive.
 * Returns
 	- Boolean isinsidechunk: Is the position inside a chunk
 
 
-`InfMap.find_in_chunk(Vector chunk)->[Table entities]`
-* Description
-	- Returns all the entities in a specified chunk
-	- This is faster than any find function because it uses table lookups
-* Arguments
-	- Vector chunk: The chunk to check
-* Returns
-	- Table entities: The entities in the chunk
-
-
 `InfMap.constrained_status(Entity ent)->[Boolean isparent]`
 * Description
-	- Returns wheather the entity is the main parent entity to be teleported
+	- Returns whether the entity is the main parent entity to be teleported
 	- Used internally
 * Arguments
 	- Entity ent: The entity to check
@@ -156,7 +158,7 @@
 
 
 `InfMap.chunk_size`
-* Size of each chunk, default is 10,000 but can be edited per map by just setting the variable
+* Half-width of each chunk in Hammer units. The default is 10,000. Set this per map before initializing terrain.
 
 
 

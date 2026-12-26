@@ -1,15 +1,16 @@
-# GMod Infinite Map [![made with - mee++](https://img.shields.io/badge/made_with-mee%2B%2B-2ea44f)](https://) ![Discord](https://img.shields.io/discord/962140720192421928?label=Discord) 
+# GMod Infinite Map ![made with - mee++](https://img.shields.io/badge/made_with-mee%2B%2B-2ea44f) ![Discord](https://img.shields.io/discord/962140720192421928?label=Discord)
 
 ### Overview
-This is a garrys mod addon that adds a map to the game called gm_infinite, as the title suggests this map visually appears infinite
-This is partially inspired by gm_infiniteflatgrass (from the Gravity Hull addon), but the map was very buggy and mostly impractical for use, especially when it comes to planes and ACF cars. Since the original creator of Gravity Hull is (presumably) dead, I am attempting to recreate it (Only the infinite map).
+
+This Garry's Mod addon includes `gm_infmap`, a map that wraps players and objects between chunks to simulate a continuous world. It was inspired by `gm_infiniteflatgrass` from Gravity Hull.
 
 ### Documentation
-Documentation can be found here: https://github.com/Mee12345/gmod-infinite-map/wiki/Documentation
-It explains (to the best of my ability) how to set up an infinite map, as well as all of the provided functions that are avalible on the lua side.
-I apologize in advance if it is difficult to read or understand. Hopefully the API will improve over time.
 
-### This mod attempts to recreate gm_infiniteflatgrass with more features including:
+See the [map setup and Lua API](docs.md) and [regression tests](tests/README.md).
+
+**Existing worlds** can keep their previous planet positions, radii and types by setting `infmap_legacy_planets 1` on the server before loading the map. The new default uses distinct coordinate pairs and allows all nine planet types.
+
+### Features
 * Generally less buggy
 * Generally better addon support
 * Ability to see over 2 billion hammer units in real time
@@ -46,8 +47,9 @@ The map isnt actually infinite, its impossible to go past the source bounds, so 
 * Entity:WorldToLocal
 * Entity:EyePos
 * Entity:NearestPoint
-* Entity:GetAttatchment
+* Entity:GetAttachment
 * Entity:GetBonePosition
+* Entity:SetEntity
 * Entity:Spawn (for constraints)
 
 * PhysObj:GetPos
@@ -55,6 +57,7 @@ The map isnt actually infinite, its impossible to go past the source bounds, so 
 * PhysObj:ApplyForceOffset
 * PhysObj:LocalToWorld
 * PhysObj:WorldToLocal
+* PhysObj:CalculateForceOffset
 * PhysObj:CalculateVelocityOffset
 * PhysObj:GetVelocityAtPoint
 * PhysObj:SetMaterial (I dont want to have to explain why this is detoured)
@@ -68,11 +71,13 @@ The map isnt actually infinite, its impossible to go past the source bounds, so 
 * NextBot:GetRangeSquaredTo
 * NextBot:GetRangeTo
 
+* CLuaLocomotion:Approach
 * CLuaLocomotion:FaceTowards
 
 * util.IsInWorld
 * util.TraceLine
 * util.TraceHull
+* util.TraceEntity
 * util.BlastDamage
 
 * ents.FindInBox
@@ -96,6 +101,7 @@ The map isnt actually infinite, its impossible to go past the source bounds, so 
 * Entity:GetPos
 * Entity:SetPos
 * Entity:LocalToWorld
+* Entity:WorldToLocal
 * Entity:WorldSpaceCenter
 * Entity:WorldSpaceAABB
 * Entity:SetRenderBounds
