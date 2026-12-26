@@ -1,14 +1,15 @@
-// this has to be forced in order for render overrides to work
+-- The spawn effect interferes with per-entity render overrides.
 hook.Add("InitPostEntity", "inf_init", function()
 	LocalPlayer():ConCommand("cl_drawspawneffect 0")
 end)
 
-local too_far = 100 * 100	// how far away before you just stop rendering entirely ^2
-local empty_function = function() end
+-- Squared distances in chunks.
+local point_bounds_distance_sqr = 16
+local box_draw_distance_sqr = 100
+local max_draw_distance_sqr = 100 * 100
+local function skip_draw() end
 
-// detour render bounds of entities in other chunks
-// needs to be updated every tick since the offset is not local to the prop
-// which entities should be checked per frame
+-- Queue new arrivals immediately and periodically drop stale entries.
 InfMap.all_ents = {}
 local listed = {}
 local function queue_bounds(ent)
@@ -17,234 +18,222 @@ local function queue_bounds(ent)
 	InfMap.all_ents[#InfMap.all_ents + 1] = ent
 end
 
-timer.Create("infinite_chunkmove_update", 0.5, 0, function()
+local function has_visible_override(ent)
+	return ent.RenderOverride and ent.RenderOverride ~= skip_draw
+end
+
+local function rebuild_bounds_queue()
 	InfMap.all_ents, listed = {}, {}
-	local lpco = LocalPlayer().CHUNK_OFFSET
-	if !lpco then return end
+	local viewer_chunk = LocalPlayer().CHUNK_OFFSET
+	if not viewer_chunk then return end
+
 	for _, ent in ipairs(ents.GetAll()) do
-		if !ent.CHUNK_OFFSET or ent.CHUNK_OFFSET == lpco then continue end
-		if !ent.RenderOverride or ent.RenderOverride == empty_function then continue end
+		if not ent.CHUNK_OFFSET or ent.CHUNK_OFFSET == viewer_chunk then continue end
+		if not has_visible_override(ent) then continue end
 		if ent:GetNoDraw() or InfMap.filter_entities(ent) then continue end
-		if (ent.CHUNK_OFFSET - lpco):LengthSqr() <= too_far then queue_bounds(ent) end
+		if (ent.CHUNK_OFFSET - viewer_chunk):LengthSqr() <= max_draw_distance_sqr then
+			queue_bounds(ent)
+		end
+	end
+end
+timer.Create("infinite_chunkmove_update", 0.5, 0, rebuild_bounds_queue)
+
+local function rotated_bounds(ent)
+	local mins, maxs = ent.RENDER_BOUNDS[1], ent.RENDER_BOUNDS[2]
+	-- GetRotatedAABB can return two zero vectors for an unrotated entity.
+	if ent:GetAngles() == Angle() then return mins, maxs end
+	return ent:GetRotatedAABB(mins, maxs)
+end
+
+-- Source culls boxes outside its map. Project each remote box toward the
+-- camera, preserving its angular size while keeping it inside the map.
+local function update_bounds(ent, eye_pos, viewer_chunk, max_distance)
+	if not IsValid(ent) or not has_visible_override(ent) or not ent.CHUNK_OFFSET then return end
+	local relative_chunk = ent.CHUNK_OFFSET - viewer_chunk
+	if relative_chunk == vector_origin then return end
+	local distance_sqr = relative_chunk:LengthSqr()
+	if distance_sqr > max_draw_distance_sqr then return end
+
+	local direction = InfMap.unlocalize_vector(ent:InfMap_GetPos(), relative_chunk) - eye_pos
+	local scale = math.min(1, max_distance / math.max(direction:Length(), 1))
+	local center = eye_pos + direction * scale
+	if not ent.RENDER_BOUNDS then
+		local mins, maxs = ent:GetRenderBounds()
+		ent.RENDER_BOUNDS = {mins, maxs}
+	end
+
+	if distance_sqr > point_bounds_distance_sqr then
+		ent:SetRenderBoundsWS(center, center)
+	else
+		local mins, maxs = rotated_bounds(ent)
+		ent:SetRenderBoundsWS(center + mins * scale, center + maxs * scale)
+	end
+end
+
+hook.Add("RenderScene", "!infinite_update_visbounds", function(eye_pos, eye_angles)
+	local max_distance = (InfMap.source_bounds[1] - InfMap.chunk_size) * 0.5
+	local viewer_chunk = LocalPlayer().CHUNK_OFFSET
+	if not viewer_chunk then return end
+	for _, ent in ipairs(InfMap.all_ents) do
+		update_bounds(ent, eye_pos, viewer_chunk, max_distance)
 	end
 end)
 
-
-hook.Add("RenderScene", "!infinite_update_visbounds", function(eyePos, eyeAngles)
-	//eyePos = LocalPlayer():GetShootPos()
-	local sub_size = (InfMap.source_bounds[1] - InfMap.chunk_size) * 0.5	// how far out render bounds can be before outside of the map
-	local lp_chunk_offset = LocalPlayer().CHUNK_OFFSET
-	if !lp_chunk_offset then return end
-	for _, ent in ipairs(InfMap.all_ents) do	// I feel bad for doing this
-		if !IsValid(ent) then continue end
-		if !ent.RenderOverride or ent.RenderOverride == empty_function then continue end
-		if !ent.CHUNK_OFFSET then continue end
-
-		// when bounding box is outside of world bounds the object isn't rendered
-		// to combat this we locally "shrink" the bounds so they are right infront of the players eyes
-		local world_chunk_offset = ent.CHUNK_OFFSET - lp_chunk_offset
-		if world_chunk_offset == vector_origin then continue end
-		if world_chunk_offset:LengthSqr() > too_far then continue end	// too far, dont render
-
-		local prop_dir = (InfMap.unlocalize_vector(ent:InfMap_GetPos(), world_chunk_offset) - eyePos)
-
-		local shrunk = math.min(1, sub_size / math.max(prop_dir:Length(), 1))
-		prop_dir = prop_dir * shrunk
-
-		// grab render bounds in case its been edited (prop resizer compatability)
-		if !ent.RENDER_BOUNDS then 
-			local min, max = ent:GetRenderBounds() 
-			ent.RENDER_BOUNDS = {min, max}
-		end
-
-		if world_chunk_offset:LengthSqr() > 16 then
-			ent:SetRenderBoundsWS(eyePos + prop_dir, eyePos + prop_dir)
-		else
-			// if entity angle is perfectly 0,0,0 GetRotatedAABB returns Vector(),Vector() for some reason
-			local min, max
-			if ent:GetAngles() != Angle() then	
-				min, max = ent:GetRotatedAABB(ent.RENDER_BOUNDS[1], ent.RENDER_BOUNDS[2])
-			else
-				min, max = ent.RENDER_BOUNDS[1], ent.RENDER_BOUNDS[2]
-			end
-
-			min = min * shrunk
-			max = max * shrunk
-			ent:SetRenderBoundsWS(eyePos + prop_dir + min, eyePos + prop_dir + max)
-			//debugoverlay.Box(eyePos + prop_dir, min, max, 0, Color(0, 0, 255, 0))
-		end
-	end
-
-end)
-
-// debug cache
 local debug_enabled = CreateClientConVar("infmap_debug", "0", true, false)
-local maxsize = InfMap.source_bounds
+local source_bounds = InfMap.source_bounds
 local black = Color(0, 0, 0, 0)
 local red = Color(255, 0, 0, 255)
 local blue = Color(0, 0, 255, 255)
 
-// A player in another chunk may be culled at their engine position. Only
-// supply a fallback draw when the engine skipped them in this render pass.
+local function draw_debug_bounds(viewer_chunk)
+	local half = Vector(1, 1, 1) * InfMap.chunk_size
+	local offset = viewer_chunk * InfMap.chunk_size * 2
+	render.DrawWireframeSphere(Vector(), 10, 10, 10, red, true)
+	render.DrawWireframeBox(Vector(), Angle(), -half, half, black, true)
+	render.DrawWireframeBox(Vector(), Angle(), -half - offset, half - offset, black, true)
+	render.DrawWireframeBox(Vector(), Angle(), -source_bounds - offset, source_bounds - offset, blue, true)
+end
+
+-- A remote player can be culled at their engine position. Draw them here
+-- only if the engine skipped them this pass.
 local drawn = {}
+local function draw_remote_players(viewer_chunk)
+	for _, ply in ipairs(player.GetAll()) do
+		if ply == LocalPlayer() or not ply:Alive() or ply:GetNoDraw() then continue end
+		if not ply.CHUNK_OFFSET or ply.CHUNK_OFFSET == viewer_chunk then continue end
+		ply:RemoveEffects(EF_DIMLIGHT)
+		if drawn[ply] or ply.ValidRenderOverride == nil or not ply.RenderOverride then continue end
+		if (ply.CHUNK_OFFSET - viewer_chunk):LengthSqr() > max_draw_distance_sqr then continue end
+		ply:RenderOverride()
+	end
+end
+
 hook.Add("PreDrawOpaqueRenderables", "infinite_player_render", function()
 	table.Empty(drawn)
 end)
+
 hook.Add("PostPlayerDraw", "infinite_player_render", function(ply)
 	drawn[ply] = true
 end)
+
 hook.Add("PostDrawOpaqueRenderables", "infinite_player_render", function(depth, sky)
 	if depth or sky then return end
-	if !LocalPlayer().CHUNK_OFFSET then return end
-	local chunk_offset = LocalPlayer().CHUNK_OFFSET
-	for _, v in ipairs(player.GetAll()) do
-		if v == LocalPlayer() or !v:Alive() or v:GetNoDraw() then continue end
-		if !v.CHUNK_OFFSET or v.CHUNK_OFFSET == chunk_offset then continue end
-		v:RemoveEffects(EF_DIMLIGHT)
-		if drawn[v] or v.ValidRenderOverride == nil or !v.RenderOverride then continue end
-		if (v.CHUNK_OFFSET - chunk_offset):LengthSqr() > too_far then continue end
-		v:RenderOverride()
-	end
-
-	// debug lines
-	if !debug_enabled:GetBool() then return end
-
-	local cs = Vector(1, 1, 1) * InfMap.chunk_size
-	local co =  chunk_offset * InfMap.chunk_size * 2
-	
-	render.DrawWireframeSphere(Vector(), 10, 10, 10, red, true)
-	render.DrawWireframeBox(Vector(), Angle(), -cs, cs, black, true)
-	
-	render.DrawWireframeBox(Vector(), Angle(), -cs - co, cs - co, black, true)
-	render.DrawWireframeBox(Vector(), Angle(), -maxsize - co, maxsize - co, blue, true)
+	local viewer_chunk = LocalPlayer().CHUNK_OFFSET
+	if not viewer_chunk then return end
+	draw_remote_players(viewer_chunk)
+	if debug_enabled:GetBool() then draw_debug_bounds(viewer_chunk) end
 end)
 
-// server tells clients when a prop has entered another chunk
-// detour rendering of entities in other chunks
-function InfMap.prop_update_chunk(ent, chunk)
-	local prev_chunk = ent.CHUNK_OFFSET
-	if !InfMap.set_chunk_collision(ent, chunk) then return end
-
-	// addons may error when calling this
-	local err, str = pcall(function() hook.Run("PropUpdateChunk", ent, chunk, prev_chunk) end)
-	if !err then ErrorNoHalt(str) end
-	
-	// loop through all ents, offset them relative to player since player has moved
-	if ent == LocalPlayer() then 
-		for k, v in ipairs(ents.GetAll()) do 
-			local min_bound, max_bound = v:GetModelRenderBounds()
-			if !min_bound or !max_bound then continue end
-			if v == ent or InfMap.filter_entities(v) then continue end
-			//v.CHUNK_OFFSET = v.CHUNK_OFFSET or prev_chunk	// corpse support
-			if !v.CHUNK_OFFSET then continue end
-
-			InfMap.prop_update_chunk(v, v.CHUNK_OFFSET)
-		end
-		return 
+local function restore_rendering(ent)
+	-- nil means we never replaced the override. false means there was none.
+	if ent.ValidRenderOverride ~= nil then
+		ent.RenderOverride = ent.OldRenderOverride
 	end
+	ent.OldRenderOverride = nil
+	ent.ValidRenderOverride = nil
 
-	// clientside models support
-	for _, parent in ipairs(ent:GetChildren()) do
-		if parent:EntIndex() != -1 then continue end
-		InfMap.prop_update_chunk(parent, chunk)	// update renderoverride
+	local bounds = ent.RENDER_BOUNDS
+	if bounds and bounds[1] and bounds[2] then
+		ent:SetRenderBounds(bounds[1], bounds[2])
 	end
+	ent.RENDER_BOUNDS = nil
 
-	// when first spawning in props will attempt to render offset before client has initialized
-	// after prop chunks have been networked to client we initalize them and therefore update all prop rendering
-	if !IsValid(LocalPlayer()) or !LocalPlayer().CHUNK_OFFSET or InfMap.filter_entities(ent) then return end
-
-	// offset single prop relative to player, only the prop has moved
-	local chunk_offset = chunk - LocalPlayer().CHUNK_OFFSET
-
-	// if in same chunk, ignore
-	// set render bounds back to the value it was at when first stored, if it doesnt exist set it to the model renderbounds
-	if chunk_offset == Vector() then 
-		if ent.ValidRenderOverride != nil then
-			ent.RenderOverride = ent.OldRenderOverride
-		end
-		ent.OldRenderOverride = nil
-		ent.ValidRenderOverride = nil
-		
-		local min, max
-		if ent.RENDER_BOUNDS then min, max = ent.RENDER_BOUNDS[1], ent.RENDER_BOUNDS[2] end
-		if min and max then 
-			ent:SetRenderBounds(min, max) 
-		end
-
-		ent.RENDER_BOUNDS = nil
-		if ent.ORIGINAL_PHYSGUN_COLOR then
-			ent:SetWeaponColor(ent.ORIGINAL_PHYSGUN_COLOR)
-			ent.ORIGINAL_PHYSGUN_COLOR = nil
-		end
-		return 
+	if ent.ORIGINAL_PHYSGUN_COLOR then
+		ent:SetWeaponColor(ent.ORIGINAL_PHYSGUN_COLOR)
+		ent.ORIGINAL_PHYSGUN_COLOR = nil
 	end
-	
-	//print("Detouring rendering of entity:", ent)
+end
 
-	// put ent in table to update renderbounds
+local function box_override(ent, offset)
+	local draw_box, set_material = render.DrawBox, render.SetMaterial
+	local material
+	return function(self)
+		if not material then
+			local name = ent:GetMaterials()[1] or ent:GetMaterial()
+			if not name or #name == 0 then return end
+			material = Material(name)
+		end
+		set_material(material)
+		draw_box(self:InfMap_GetPos() + offset, self:GetAngles(), self:OBBMins(), self:OBBMaxs())
+	end
+end
+
+local function model_override(offset, is_player, has_override)
+	local start_3d, end_3d, eye_pos = cam.Start3D, cam.End3D, EyePos
+	return function(self)
+		if is_player then drawn[self] = true end
+		start_3d(eye_pos() - offset)
+		if has_override then
+			self:OldRenderOverride()
+		else
+			self:DrawModel()
+		end
+		end_3d()
+	end
+end
+
+local function set_remote_rendering(ent, relative_chunk)
 	queue_bounds(ent)
-
-	// physgun glow and beam can be seen from any chunk
-	// turn physgun off by setting its color to negative infinity if its not in our chunk
 	if ent:IsPlayer() then
+		-- Hide the physgun glow and beam across chunks.
 		ent.ORIGINAL_PHYSGUN_COLOR = ent.ORIGINAL_PHYSGUN_COLOR or ent:GetWeaponColor()
 		ent:SetWeaponColor(Vector(-math.huge, -math.huge, -math.huge))
 	end
 
-	local visual_offset = Vector(1, 1, 1) * (chunk_offset * InfMap.chunk_size * 2)
+	local offset = Vector(1, 1, 1) * (relative_chunk * InfMap.chunk_size * 2)
 	if ent.ValidRenderOverride == nil then
 		ent.OldRenderOverride = ent.RenderOverride
 		ent.ValidRenderOverride = ent.RenderOverride and true or false
 	end
-	
-	// lod test
-	local len = chunk_offset:LengthSqr()
+
+	local distance_sqr = relative_chunk:LengthSqr()
 	local is_player = ent:IsPlayer()
-	if len > too_far then
-		ent.RenderOverride = empty_function
-		return
-	end
-	if len > 100 and !is_player then	// make players have no lod so u can see your friends far away :)
-		// object is so small and so far away why even bother rendering it
+	if distance_sqr > max_draw_distance_sqr then
+		ent.RenderOverride = skip_draw
+	elseif distance_sqr > box_draw_distance_sqr and not is_player then
 		if ent:BoundingRadius() < 10 or ent:IsWeapon() then
-			ent.RenderOverride = empty_function
-			return 
-		end
-
-		local render_DrawBox = render.DrawBox
-		local render_SetMaterial = render.SetMaterial
-
-		local mat = nil
-		ent.RenderOverride = function(self)	// high lod
-			if !mat then 
-				local mat_str = ent:GetMaterials()[1] or ent:GetMaterial()
-				if mat_str and #mat_str != 0 then 
-					mat = Material(mat_str)
-				else
-					return 
-				end
-			end
-			render_SetMaterial(mat)
-			render_DrawBox(self:InfMap_GetPos() + visual_offset, self:GetAngles(), self:OBBMins(), self:OBBMaxs())
+			ent.RenderOverride = skip_draw
+		else
+			ent.RenderOverride = box_override(ent, offset)
 		end
 	else
-		local cam_Start3D = cam.Start3D
-		local cam_End3D = cam.End3D
-		local eyePos = EyePos
-		if !ent.ValidRenderOverride then
-			ent.RenderOverride = function(self)	// low lod
-				if is_player then drawn[self] = true end
-				cam_Start3D(eyePos() - visual_offset)
-				self:DrawModel()
-				cam_End3D()
-			end
-		else
-			ent.RenderOverride = function(self)	// low lod
-				if is_player then drawn[self] = true end
-				cam_Start3D(eyePos() - visual_offset)
-				self:OldRenderOverride()
-				cam_End3D()
-			end
-		end
+		ent.RenderOverride = model_override(offset, is_player, ent.ValidRenderOverride)
+	end
+end
+
+-- A viewer chunk change invalidates every relative offset.
+local function refresh_view(viewer)
+	for _, ent in ipairs(ents.GetAll()) do
+		local mins, maxs = ent:GetModelRenderBounds()
+		if not mins or not maxs then continue end
+		if ent == viewer or InfMap.filter_entities(ent) then continue end
+		if ent.CHUNK_OFFSET then InfMap.prop_update_chunk(ent, ent.CHUNK_OFFSET) end
+	end
+end
+
+function InfMap.prop_update_chunk(ent, chunk)
+	local previous = ent.CHUNK_OFFSET
+	if not InfMap.set_chunk_collision(ent, chunk) then return end
+
+	local ok, err = pcall(hook.Run, "PropUpdateChunk", ent, chunk, previous)
+	if not ok then ErrorNoHalt(err) end
+
+	if ent == LocalPlayer() then
+		refresh_view(ent)
+		return
+	end
+
+	for _, child in ipairs(ent:GetChildren()) do
+		if child:EntIndex() == -1 then InfMap.prop_update_chunk(child, chunk) end
+	end
+
+	-- Entity offsets may arrive before the local player's initial snapshot.
+	local viewer = LocalPlayer()
+	if not IsValid(viewer) or not viewer.CHUNK_OFFSET or InfMap.filter_entities(ent) then return end
+	local relative_chunk = chunk - viewer.CHUNK_OFFSET
+	if relative_chunk == Vector() then
+		restore_rendering(ent)
+	else
+		set_remote_rendering(ent, relative_chunk)
 	end
 end
