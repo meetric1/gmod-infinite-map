@@ -1,8 +1,8 @@
-// this file controls visual chunkloading and rendering
-InfMap.megachunk_size = 10	// in chunks
-InfMap.render_distance = 2	// ^
-InfMap.render_max_height = 100	// ^
-InfMap.filter.infmap_terrain_render = true // dont pass in chunks
+-- A tile spans two megachunk half-widths. The visible grid is centered on the player.
+InfMap.megachunk_size = 10
+InfMap.render_distance = 2
+InfMap.render_max_height = 100
+InfMap.filter.infmap_terrain_render = true
 InfMap.terrain_material = "infmap/flatgrass"
 
 local function localChunk()
@@ -10,134 +10,161 @@ local function localChunk()
 	if IsValid(ply) then return ply.CHUNK_OFFSET end
 end
 
-// chunkloading
-local last_mega_chunk
+local lastCenter
 local tileError = false
 InfMap.client_chunks = InfMap.client_chunks or {}
-hook.Add("PropUpdateChunk", "infmap_terrain_init", function(ent, chunk, old_chunk)
-	if ent == LocalPlayer() and chunk and chunk[3] <= InfMap.render_max_height then
-		local _, mega_chunk = InfMap.localize_vector(chunk, InfMap.megachunk_size) mega_chunk[3] = 0
-		local chunk_scale = InfMap.chunk_size * 2
-		local delta_chunk = mega_chunk - (last_mega_chunk or mega_chunk)
-		local chunk_alloc = table.Copy(InfMap.client_chunks)
-		local time = 0
-		local failed = false
-		for y = -InfMap.render_distance, InfMap.render_distance do
-			InfMap.client_chunks[y] = InfMap.client_chunks[y] or {}
-			for x = -InfMap.render_distance, InfMap.render_distance do
-				// if the chunk the current xy chunk is going to go to is outside of the render distance remove it
-				if math.abs(x - delta_chunk[1]) > InfMap.render_distance or math.abs(y - delta_chunk[2]) > InfMap.render_distance then
-					SafeRemoveEntity(InfMap.client_chunks[y][x])
-					InfMap.client_chunks[y][x] = nil
-				end
 
-				if chunk_alloc[y + delta_chunk[2]] and chunk_alloc[y + delta_chunk[2]][x + delta_chunk[1]] then
-					InfMap.client_chunks[y][x] = chunk_alloc[y + delta_chunk[2]][x + delta_chunk[1]]
-				else
-					InfMap.client_chunks[y][x] = nil
-				end
-				// create chunk if it doesnt exist
-				if not IsValid(InfMap.client_chunks[y][x]) then
-					local location = Vector(x, y, 0) + mega_chunk
-					local e = ents.CreateClientside("infmap_terrain_render")
-					if IsValid(e) then e:Spawn() end
-					if not IsValid(e) then
-						if not tileError then
-							ErrorNoHalt("[InfMap] Could not create terrain tile at " .. InfMap.ezcoord(location) .. ". Check the client entity limit.\n")
-						end
-						failed, tileError = true, true
-						continue
-					end
-					e:SetAngles(Angle())
-					e:SetMaterial(InfMap.terrain_material)
-					e.CHUNK_OFFSET = location
-					e:GenerateMesh(InfMap.height_function, location * InfMap.megachunk_size * 2, time)
-					InfMap.client_chunks[y][x] = e
-					time = time + 0.01
-				end
+local function createTile(location, delay)
+	local tile = ents.CreateClientside("infmap_terrain_render")
+	if IsValid(tile) then tile:Spawn() end
+	if not IsValid(tile) then
+		if not tileError then
+			ErrorNoHalt("[InfMap] Could not create terrain tile at " .. InfMap.ezcoord(location) .. ". Check the client entity limit.\n")
+		end
+		tileError = true
+		return
+	end
 
-				local e = InfMap.client_chunks[y][x]
-				if !e.RENDER_MESH then continue end
-				e.RENDER_MESH.Matrix:SetTranslation((e.CHUNK_OFFSET * InfMap.megachunk_size * 2 - chunk) * chunk_scale)
+	tile:SetAngles(Angle())
+	tile:SetMaterial(InfMap.terrain_material)
+	tile.CHUNK_OFFSET = location
+	tile:GenerateMesh(InfMap.height_function, location * InfMap.megachunk_size * 2, delay)
+	return tile
+end
+
+local function outsideGrid(x, y)
+	return math.abs(x) > InfMap.render_distance or math.abs(y) > InfMap.render_distance
+end
+
+hook.Add("PropUpdateChunk", "infmap_terrain_init", function(ent, chunk, oldChunk)
+	if ent ~= LocalPlayer() or not chunk or chunk[3] > InfMap.render_max_height then return end
+
+	local _, center = InfMap.localize_vector(chunk, InfMap.megachunk_size)
+	center[3] = 0
+	local stride = InfMap.chunk_size * 2
+	local delta = center - (lastCenter or center)
+	local previous = table.Copy(InfMap.client_chunks)
+	local delay, failed = 0, false
+
+	for y = -InfMap.render_distance, InfMap.render_distance do
+		local row = InfMap.client_chunks[y] or {}
+		InfMap.client_chunks[y] = row
+		local oldRow = previous[y + delta[2]]
+		for x = -InfMap.render_distance, InfMap.render_distance do
+			-- Discard old tiles leaving the window, then look up the tile now in this slot.
+			if outsideGrid(x - delta[1], y - delta[2]) then
+				SafeRemoveEntity(row[x])
+				row[x] = nil
+			end
+			row[x] = oldRow and oldRow[x + delta[1]] or nil
+			local tile = row[x]
+			if not IsValid(tile) then
+				tile = createTile(Vector(x, y, 0) + center, delay)
+				if not tile then
+					failed = true
+					continue
+				end
+				row[x] = tile
+				delay = delay + 0.01
+			end
+
+			if tile.RENDER_MESH then
+				local offset = tile.CHUNK_OFFSET * InfMap.megachunk_size * 2 - chunk
+				tile.RENDER_MESH.Matrix:SetTranslation(offset * stride)
 			end
 		end
-
-		tileError = failed
-		last_mega_chunk = mega_chunk
 	end
+	tileError = failed
+	lastCenter = center
 end)
 
-// update renderbounds for these entities since they can appear outside of the source bounds
-local chunksize = Vector(1, 1, 0) * InfMap.chunk_size * InfMap.megachunk_size * 2
-local switch = false
+local tileSize = Vector(1, 1, 0) * InfMap.chunk_size * InfMap.megachunk_size * 2
+local tilesHidden = false
 hook.Add("RenderScene", "infmap_update_renderbounds", function(eyePos)
 	local chunk = localChunk()
 	if not chunk then return end
-	local invalid = chunk[3] > InfMap.render_max_height
-	if invalid and switch then return end
-	switch = false
-	for y = -InfMap.render_distance, InfMap.render_distance do
-		if !InfMap.client_chunks[y] then continue end
-		for x = -InfMap.render_distance, InfMap.render_distance do
-			local chunk = InfMap.client_chunks[y][x]
-			if !IsValid(chunk) or !chunk.RENDER_MESH then continue end
 
-			// update render bounds when visible
-			chunk:SetLocalRenderBounds(eyePos, chunksize)
-			chunk:SetNoDraw(invalid)
-			chunk:SetMaterial(InfMap.terrain_material)	//fixes materialurl addon for some reason
+	local hide = chunk[3] > InfMap.render_max_height
+	if hide and tilesHidden then return end
+	tilesHidden = false
+	for y = -InfMap.render_distance, InfMap.render_distance do
+		local row = InfMap.client_chunks[y]
+		if not row then continue end
+		for x = -InfMap.render_distance, InfMap.render_distance do
+			local tile = row[x]
+			if not IsValid(tile) or not tile.RENDER_MESH then continue end
+			tile:SetLocalRenderBounds(eyePos, tileSize)
+			tile:SetNoDraw(hide)
+			tile:SetMaterial(InfMap.terrain_material) -- Preserve MaterialURL compatibility.
 		end
 	end
-	if invalid then switch = true end
+	tilesHidden = hide
 end)
 
-// bigass plane
-local size = 1000000000
-local uvsize = 100000
-local min = -100000
-local big_plane = Mesh()
-big_plane:BuildFromTriangles({
-	{pos = Vector(size, size, min), normal = Vector(0, 0, 1), u = uvsize, v = 0, tangent = Vector(1, 0, 0), userdata = {1, 0, 0, -1}},
-	{pos = Vector(size, -size, min), normal = Vector(0, 0, 1), u = uvsize, v = uvsize, tangent = Vector(1, 0, 0), userdata = {1, 0, 0, -1}},
-	{pos = Vector(-size, -size, min), normal = Vector(0, 0, 1), u = 0, v = uvsize, tangent = Vector(1, 0, 0), userdata = {1, 0, 0, -1}},
-	{pos = Vector(size, size, min), normal = Vector(0, 0, 1), u = uvsize, v = 0, tangent = Vector(1, 0, 0), userdata = {1, 0, 0, -1}},
-	{pos = Vector(-size, -size, min), normal = Vector(0, 0, 1), u = 0, v = uvsize, tangent = Vector(1, 0, 0), userdata = {1, 0, 0, -1}},
-	{pos = Vector(-size, size, min), normal = Vector(0, 0, 1), u = 0, v = 0, tangent = Vector(1, 0, 0), userdata = {1, 0, 0, -1}},
+-- Extend the ground into the skybox beyond the detailed tiles.
+local function horizonVertex(x, y)
+	local extent, uv = 1000000000, 100000
+	return {
+		pos = Vector(x * extent, y * extent, -100000),
+		normal = Vector(0, 0, 1),
+		u = x > 0 and uv or 0,
+		v = y < 0 and uv or 0,
+		tangent = Vector(1, 0, 0),
+		userdata = {1, 0, 0, -1}
+	}
+end
+
+local horizon = Mesh()
+horizon:BuildFromTriangles({
+	horizonVertex(1, 1), horizonVertex(1, -1), horizonVertex(-1, -1),
+	horizonVertex(1, 1), horizonVertex(-1, -1), horizonVertex(-1, 1),
 })
 
 local render = render
-local default_mat = Material(InfMap.terrain_material)
-local plane_matrix = Matrix()
-hook.Add("PostDraw2DSkyBox", "infmap_terrain_skybox", function()	//draw bigass plane
+local horizonMaterial = Material(InfMap.terrain_material)
+local horizonMatrix = Matrix()
+hook.Add("PostDraw2DSkyBox", "infmap_terrain_skybox", function()
 	local chunk = localChunk()
 	if not chunk then return end
-	render.OverrideDepthEnable(true, false)	// dont write to z buffer, this is in "skybox"
-	render.SetMaterial(default_mat)
+	render.OverrideDepthEnable(true, false)
+	render.SetMaterial(horizonMaterial)
 	render.ResetModelLighting(2, 2, 2)
 	render.SetLocalModelLights()
 
 	local offset = Vector(chunk)
 	offset[1] = offset[1] % 1000
 	offset[2] = offset[2] % 1000
-
-	default_mat:SetFloat("$alpha", 1)	// make it visible
-	plane_matrix:SetTranslation(InfMap.unlocalize_vector(Vector(), -offset))
-	cam.PushModelMatrix(plane_matrix)
-	big_plane:Draw()
+	horizonMaterial:SetFloat("$alpha", 1)
+	horizonMatrix:SetTranslation(InfMap.unlocalize_vector(Vector(), -offset))
+	cam.PushModelMatrix(horizonMatrix)
+	horizon:Draw()
 	cam.PopModelMatrix()
 	render.OverrideDepthEnable(false, false)
 end)
 
 InfMap.cloud_rts = {}
 InfMap.cloud_mats = {}
+local cloudLayers, cloudSize = 10, 512
 
--- Generate one scanline per frame. Transparent spans are already clear.
-local cloud_layers = 10
+local function createCloudLayer(index)
+	local name = "infmap_clouds" .. index
+	local target = GetRenderTarget(name, cloudSize, cloudSize)
+	InfMap.cloud_rts[index] = target
+	InfMap.cloud_mats[index] = CreateMaterial(name, "UnlitGeneric", {
+		["$basetexture"] = target:GetName(),
+		["$model"] = "1",
+		["$nocull"] = "1",
+		["$translucent"] = "1",
+	})
+	render.ClearRenderTarget(target, Color(127, 127, 127, 0))
+end
+
+-- Submit equal-alpha spans together. The final transparent sample flushes the row.
 local function drawCloudRow(y, layer, detail)
 	local start, alpha = 0, 0
-	for x = 0, 512 do
+	for x = 0, cloudSize do
 		local value = 0
-		if x < 512 then
+		if x < cloudSize then
 			local density = InfMap.simplex.Noise3D(x / 30, y / 30, layer / 50) - layer * 0.015
 			value = math.Clamp(math.floor(density * 1024 + detail[x]), 0, 255)
 		end
@@ -151,82 +178,71 @@ local function drawCloudRow(y, layer, detail)
 	end
 end
 
-local cloud_coro = coroutine.create(function()
-	for i = 1, cloud_layers do
-		InfMap.cloud_rts[i] = GetRenderTarget("infmap_clouds" .. i, 512, 512)
-		InfMap.cloud_mats[i] = CreateMaterial("infmap_clouds" .. i, "UnlitGeneric", {
-			["$basetexture"] = InfMap.cloud_rts[i]:GetName(),
-			["$model"] = "1",
-			["$nocull"] = "1",
-			["$translucent"] = "1",
-		})
-		render.ClearRenderTarget(InfMap.cloud_rts[i], Color(127, 127, 127, 0))	// make gray so clouds have nice gray sides
-	end
+local function renderCloudRow(y, layer, detail)
+	render.PushRenderTarget(InfMap.cloud_rts[layer])
+	cam.Start2D()
+	local ok, reason = pcall(drawCloudRow, y, layer, detail)
+	cam.End2D()
+	render.PopRenderTarget()
+	if not ok then error("layer " .. layer .. ", row " .. y .. ": " .. tostring(reason)) end
+end
 
+local function generateClouds()
+	for layer = 1, cloudLayers do createCloudLayer(layer) end
+
+	-- Share the 2D detail between layers and yield once per scanline.
 	local detail = {}
-	for y = 0, 511 do
-		for x = 0, 511 do
+	for y = 0, cloudSize - 1 do
+		for x = 0, cloudSize - 1 do
 			detail[x] = (InfMap.simplex.Noise2D(x / 7, y / 7) + 1) * 128
 		end
-		for i = 1, cloud_layers do
-			render.PushRenderTarget(InfMap.cloud_rts[i])
-			cam.Start2D()
-			local ok, reason = pcall(drawCloudRow, y, i, detail)
-			cam.End2D()
-			render.PopRenderTarget()
-			if not ok then error("layer " .. i .. ", row " .. y .. ": " .. tostring(reason)) end
+		for layer = 1, cloudLayers do
+			renderCloudRow(y, layer, detail)
 		end
-
 		coroutine.yield()
 	end
-end)
+end
 
+local function drawCloudLayers(offset)
+	-- Draw back to front, reversing the layer order below the clouds.
+	local first, last, step = 1, cloudLayers, 1
+	if not (offset[3] > 1) then first, last, step = cloudLayers, 1, -1 end
+	for layer = first, last, step do
+		render.SetMaterial(InfMap.cloud_mats[layer])
+		local center = InfMap.unlocalize_vector(Vector(0, 0, (layer - 1) * 10000), -offset)
+		render.DrawQuadEasy(center, Vector(0, 0, 1), 20000000, 20000000)
+	end
+end
+
+local cloudGenerator = coroutine.create(generateClouds)
 hook.Add("PreDrawTranslucentRenderables", "infmap_clouds", function(_, sky)
 	local chunk = localChunk()
-	if sky or not chunk or not cloud_coro then return end
+	if sky or not chunk or not cloudGenerator then return end
+
 	local offset = Vector(chunk)
 	offset[1] = ((offset[1] + 250 + CurTime() * 0.1) % 500) - 250
 	offset[2] = ((offset[2] + 250 + CurTime() * 0.1) % 500) - 250
 	offset[3] = offset[3] - 10
 
-	if coroutine.status(cloud_coro) == "suspended" then
-		local ok, reason = coroutine.resume(cloud_coro)
+	if coroutine.status(cloudGenerator) == "suspended" then
+		local ok, reason = coroutine.resume(cloudGenerator)
 		if not ok then
-			cloud_coro = nil
+			cloudGenerator = nil
 			ErrorNoHalt("[InfMap] Cloud generation failed. Clouds disabled: " .. tostring(reason) .. "\n")
 			return
 		end
 	end
-
-	// render cloud planes
-	if offset[3] > 1 then
-		for i = 1, cloud_layers do	// overlay 10 planes to give amazing 3d look
-			render.SetMaterial(InfMap.cloud_mats[i])
-			render.DrawQuadEasy(InfMap.unlocalize_vector(Vector(0, 0, (i - 1) * 10000), -offset), Vector(0, 0, 1), 20000000, 20000000)
-		end
-	else
-		for i = cloud_layers, 1, -1 do	// do same thing but render in reverse since we are under clouds
-			render.SetMaterial(InfMap.cloud_mats[i])
-			render.DrawQuadEasy(InfMap.unlocalize_vector(Vector(0, 0, (i - 1) * 10000), -offset), Vector(0, 0, 1), 20000000, 20000000)
-		end
-	end
+	drawCloudLayers(offset)
 end)
 
-hook.Add("SetupWorldFog", "!infmap_fog", function()	// The Fog Is Coming
+hook.Add("SetupWorldFog", "!infmap_fog", function()
 	local chunk = localChunk()
 	if not chunk then return end
-	local co = chunk[3]
+	local altitude = chunk[3]
 	render.FogStart(500000)
-	render.FogMaxDensity(0.5 + (co / 400))	// magic numbers that look good
+	render.FogMaxDensity(0.5 + (altitude / 400))
 	render.FogColor(153, 178, 204)
-	//render.FogColor(180, 190, 200)
-	render.FogEnd(1000000 + math.max((co - 14) * 1000000, 0))
+	render.FogEnd(1000000 + math.max((altitude - 14) * 1000000, 0))
 	render.FogMode(MATERIAL_FOG_LINEAR)
-
-	//render.FogStart(50000000)
-	//render.FogMaxDensity(0.9)	// magic numbers that look good
-	//render.FogColor(153, 178, 204)
-	//render.FogEnd(500000000)
-	//render.FogMode(MATERIAL_FOG_LINEAR)
 	return true
 end)

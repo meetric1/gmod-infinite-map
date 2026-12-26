@@ -1,238 +1,221 @@
-local gravity_convar = GetConVar("sv_gravity")
+local gravityConVar = GetConVar("sv_gravity")
 
 InfMap.water_height = -5000
 InfMap.water_material = "infmap/water_warp"
 
 local function inWater(pos)
-    return pos[3] < InfMap.water_height
+	return pos[3] < InfMap.water_height
 end
 
 -- GetPos is camera-relative on clients. Prediction and the server need the same height.
 local function playerInWater(ply)
-    return ply.CHUNK_OFFSET and inWater(InfMap.unlocalize_vector(ply:InfMap_GetPos(), ply.CHUNK_OFFSET))
+	return ply.CHUNK_OFFSET and inWater(InfMap.unlocalize_vector(ply:InfMap_GetPos(), ply.CHUNK_OFFSET))
 end
 
-// water screenspace overlay
-local changedWater = false
+local wasUnderwater = false
 hook.Add("RenderScreenspaceEffects", "infmap_water_pp", function()
-    local ply = LocalPlayer()
-    if not IsValid(ply) or not ply.CHUNK_OFFSET then return end
-    if inWater(InfMap.unlocalize_vector(EyePos(), ply.CHUNK_OFFSET)) then
-        DrawMaterialOverlay(InfMap.water_material, 0.1)
-        DrawMaterialOverlay("effects/water_warp01", 0.1)
-        
-        if !changedWater then
-            changedWater = true
-            LocalPlayer():EmitSound("Physics.WaterSplash")
-            LocalPlayer():SetDSP(14, true)
-        end
-    elseif changedWater then
-        changedWater = false
-        LocalPlayer():EmitSound("Physics.WaterSplash")
-        LocalPlayer():SetDSP(0, true)
-    end
+	local ply = LocalPlayer()
+	if not IsValid(ply) or not ply.CHUNK_OFFSET then return end
+	local underwater = inWater(InfMap.unlocalize_vector(EyePos(), ply.CHUNK_OFFSET))
+	if underwater then
+		DrawMaterialOverlay(InfMap.water_material, 0.1)
+		DrawMaterialOverlay("effects/water_warp01", 0.1)
+	end
+
+	if underwater == wasUnderwater then return end
+	wasUnderwater = underwater
+	LocalPlayer():EmitSound("Physics.WaterSplash")
+	LocalPlayer():SetDSP(underwater and 14 or 0, true)
 end)
 
-// swim code yoinked from gwater, thanks again kodya
-// player animations
+-- Swimming movement adapted from Kodya's GWater. Apply half of the gravity correction
+-- in each movement hook so prediction and the server integrate it in the same order.
+local function compensateGravity(ply, velocity)
+	local multiplier = ply:GetGravity() == 0 and 1 or ply:GetGravity()
+	local gravity = multiplier * gravityConVar:GetFloat() * 0.5
+	velocity.z = velocity.z + FrameTime() * gravity
+end
+
+local function swimAcceleration(ply, move)
+	local angles = move:GetMoveAngles()
+	local input = angles:Forward() * move:GetForwardSpeed()
+		+ angles:Right() * move:GetSideSpeed()
+		+ angles:Up() * move:GetUpSpeed()
+	local direction = input:GetNormalized()
+	local speed = math.min(input:Length(), ply:GetMaxSpeed())
+	local acceleration = direction * speed * 2
+	if bit.band(move:GetButtons(), IN_JUMP) ~= 0 then
+		acceleration.z = acceleration.z + ply:GetMaxSpeed()
+	end
+	return acceleration
+end
+
 hook.Add("CalcMainActivity", "infmap_water_swimming", function(ply)
 	if not playerInWater(ply) or ply:IsOnGround() or ply:InVehicle() then return end
 	return ACT_MP_SWIM, -1
 end)
 
-// main movement
 hook.Add("Move", "infmap_water_swimming", function(ply, move)
-    if not playerInWater(ply) then return end
-
-	local vel = move:GetVelocity()
-	local ang = move:GetMoveAngles()
-
-	local acel =
-	(ang:Forward() * move:GetForwardSpeed()) +
-	(ang:Right() * move:GetSideSpeed()) +
-	(ang:Up() * move:GetUpSpeed())
-
-	local aceldir = acel:GetNormalized()
-	local acelspeed = math.min(acel:Length(), ply:GetMaxSpeed())
-	acel = aceldir * acelspeed * 2
-
-	if bit.band(move:GetButtons(), IN_JUMP) ~= 0 then
-	    acel.z = acel.z + ply:GetMaxSpeed()
-	end
-
-	vel = vel + acel * FrameTime()
-	vel = vel * (1 - FrameTime() * 2)
-
-	local pgrav = ply:GetGravity() == 0 and 1 or ply:GetGravity()
-	local gravity = pgrav * gravity_convar:GetFloat() * 0.5
-	vel.z = vel.z + FrameTime() * gravity
-
-	move:SetVelocity(vel * 0.99)
+	if not playerInWater(ply) then return end
+	local velocity = move:GetVelocity()
+	velocity = velocity + swimAcceleration(ply, move) * FrameTime()
+	velocity = velocity * (1 - FrameTime() * 2)
+	compensateGravity(ply, velocity)
+	move:SetVelocity(velocity * 0.99)
 end)
 
-// secondary, final movement
 hook.Add("FinishMove", "infmap_water_swimming", function(ply, move)
 	if not playerInWater(ply) then return end
-	local vel = move:GetVelocity()
-	local pgrav = ply:GetGravity() == 0 and 1 or ply:GetGravity()
-	local gravity = pgrav * gravity_convar:GetFloat() * 0.5
-
-	vel.z = vel.z + FrameTime() * gravity
-	move:SetVelocity(vel)
+	local velocity = move:GetVelocity()
+	compensateGravity(ply, velocity)
+	move:SetVelocity(velocity)
 end)
 
-// serverside stuff now
 if CLIENT then
-    local waterMatrix1 = Matrix()
-    waterMatrix1:SetScale(Vector(100000, 100000, 1))
+	local function waterMatrix(scale)
+		local matrix = Matrix()
+		matrix:SetScale(Vector(scale, scale, 1))
+		return matrix
+	end
 
-    local waterMatrix2 = Matrix()
-    waterMatrix2:SetScale(Vector(1000000, 1000000, 1))
+	local nearWater = waterMatrix(100000)
+	local farWater = waterMatrix(1000000)
 
-    local uvscale = 1000
-    local waterMesh = Mesh()
-    waterMesh:BuildFromTriangles({
-        {pos = Vector(-1, -1, 0), u = 0, v = uvscale},
-        {pos = Vector(1, 1, 0), u = uvscale, v = 0},
-        {pos = Vector(1, -1, 0), u = uvscale, v = uvscale},
+	local function corner(x, y)
+		return {pos = Vector(x, y, 0), u = x > 0 and 1000 or 0, v = y < 0 and 1000 or 0}
+	end
 
-        {pos = Vector(-1, -1, 0), u = 0, v = uvscale},
-        {pos = Vector(-1, 1, 0), u = 0, v = 0},
-        {pos = Vector(1, 1, 0), u = uvscale, v = 0},
+	-- Both windings keep the near plane visible from below.
+	local waterMesh = Mesh()
+	waterMesh:BuildFromTriangles({
+		corner(-1, -1), corner(1, 1), corner(1, -1),
+		corner(-1, -1), corner(-1, 1), corner(1, 1),
+		corner(-1, -1), corner(1, -1), corner(1, 1),
+		corner(-1, -1), corner(1, 1), corner(-1, 1),
+	})
 
-        {pos = Vector(-1, -1, 0), u = 0, v = uvscale},
-        {pos = Vector(1, -1, 0), u = uvscale, v = uvscale},
-        {pos = Vector(1, 1, 0), u = uvscale, v = 0},
+	local function drawWater(matrix)
+		cam.PushModelMatrix(matrix)
+		waterMesh:Draw()
+		cam.PopModelMatrix()
+	end
 
-        {pos = Vector(-1, -1, 0), u = 0, v = uvscale},
-        {pos = Vector(1, 1, 0), u = uvscale, v = 0},
-        {pos = Vector(-1, 1, 0), u = 0, v = 0},
-    })
+	local water = Material(InfMap.water_material)
+	hook.Add("PreDrawTranslucentRenderables", "infmap_water_draw", function(_, sky)
+		local ply = LocalPlayer()
+		if sky or not IsValid(ply) or not ply.CHUNK_OFFSET then return end
+		local verticalChunk = Vector(0, 0, ply.CHUNK_OFFSET[3])
+		if verticalChunk[3] > InfMap.render_max_height then return end
 
-    local water = Material(InfMap.water_material)
-    hook.Add("PreDrawTranslucentRenderables", "infmap_water_draw", function(_, sky)
-        local ply = LocalPlayer()
-        if sky or not IsValid(ply) or not ply.CHUNK_OFFSET then return end
-        local co = Vector(0, 0, ply.CHUNK_OFFSET[3])
-        if co[3] > InfMap.render_max_height then return end
-
-        local zfighting_offset = math.max(co[3] - 20, 0) * 900
-        local water_height = Vector(0, 0, InfMap.water_height - zfighting_offset)
-        waterMatrix1:SetTranslation(InfMap.unlocalize_vector(water_height, -co))
-        waterMatrix2:SetTranslation(InfMap.unlocalize_vector(water_height * 1.1, -co))
-        render.SetMaterial(water)
-
-        cam.PushModelMatrix(waterMatrix1)
-            waterMesh:Draw()
-        cam.PopModelMatrix()
-
-        if InfMap.unlocalize_vector(EyePos(), ply.CHUNK_OFFSET)[3] < water_height[3] then return end
-
-        cam.PushModelMatrix(waterMatrix2)
-            waterMesh:Draw()
-        cam.PopModelMatrix()
-    end)
-    return 
+		local depthBias = math.max(verticalChunk[3] - 20, 0) * 900
+		local surface = Vector(0, 0, InfMap.water_height - depthBias)
+		nearWater:SetTranslation(InfMap.unlocalize_vector(surface, -verticalChunk))
+		farWater:SetTranslation(InfMap.unlocalize_vector(surface * 1.1, -verticalChunk))
+		render.SetMaterial(water)
+		drawWater(nearWater)
+		if InfMap.unlocalize_vector(EyePos(), ply.CHUNK_OFFSET)[3] < surface[3] then return end
+		drawWater(farWater)
+	end)
+	return
 end
 
 hook.Add("PlayerFootstep", "infmap_water_footsteps", function(ply, pos, foot, sound, volume, rf)
-    if playerInWater(ply) then
-        ply:EmitSound(foot == 0 and "Water.StepLeft" or "Water.StepRight", nil, nil, volume, CHAN_BODY)     // volume doesnt work for some reason.. oh well
-        return true
-    end
-end )
-
-// no fall damage in fake water
-hook.Add("GetFallDamage", "infmap_water_falldmg", function(ply, speed)
-    // for some reason player position isnt fully accurate when this is called
-    local tr = util.TraceHull({
-        start = ply:GetPos(),
-        endpos = ply:GetPos() + ply:GetVelocity(),
-        maxs = ply:OBBMaxs(),
-        mins = ply:OBBMins(),
-        filter = ply
-    })
-    if tr and tr.Hit and inWater(tr.HitPos) then return 0 end
+	if not playerInWater(ply) then return end
+	local step = foot == 0 and "Water.StepLeft" or "Water.StepRight"
+	ply:EmitSound(step, nil, nil, volume, CHAN_BODY)
+	return true
 end)
 
+hook.Add("GetFallDamage", "infmap_water_falldmg", function(ply, speed)
+	-- The player's origin can still be above the surface at impact.
+	local trace = util.TraceHull({
+		start = ply:GetPos(),
+		endpos = ply:GetPos() + ply:GetVelocity(),
+		maxs = ply:OBBMaxs(),
+		mins = ply:OBBMins(),
+		filter = ply
+	})
+	if trace and trace.Hit and inWater(trace.HitPos) then return 0 end
+end)
 
-if SERVER then
-    local IsValid = IsValid
-    local positions = {}
-    local valid_materials = {
-        ["floating_metal_barrel"] = true,
-        ["wood"] = true,
-        ["wood_crate"] = true,
-        ["wood_furniture"] = true,
-        ["rubbertire"] = true,
-        ["wood_solid"] = true,
-        ["plastic"] = true,
-        ["watermelon"] = true,
-        ["default"] = true,
-        ["cardboard"] = true,
-        ["paper"] = true,
-        ["popcan"] = true,
-        ["plastic_barrel"] = true,
-    }
-    hook.Add("Think", "infmap_water_buoyancy", function()
-        local waterHeight = InfMap.water_height
-        local entities = ents.FindByClass("prop_*")
-        for _, prop in ipairs(entities) do
-            local phys = prop:GetPhysicsObject()
-            // extinguish if in water
-            if inWater(prop:GetPos()) and prop:IsOnFire() then prop:Extinguish() end
+if not SERVER then return end
 
-            if not IsValid(phys) or phys:IsAsleep() then continue end
+local IsValid = IsValid
+local buoyantMaterials = {
+	floating_metal_barrel = true,
+	wood = true,
+	wood_crate = true,
+	wood_furniture = true,
+	rubbertire = true,
+	wood_solid = true,
+	plastic = true,
+	watermelon = true,
+	default = true,
+	cardboard = true,
+	paper = true,
+	popcan = true,
+	plastic_barrel = true,
+}
 
-            local is_airboat = prop:GetClass() == "prop_vehicle_airboat"
-            if valid_materials[phys:GetMaterial()] or is_airboat then 
-                -- A long object can be partly submerged when its local Z extent is tiny.
-                local worldMin = prop:WorldSpaceAABB()
-                if worldMin[3] > waterHeight + 1 then continue end
-                local mins = prop:OBBMins()
-                local maxs = prop:OBBMaxs()
+local corners = {}
+local function sampleCorners(prop, airboat)
+	local mins, maxs = prop:OBBMins(), prop:OBBMaxs()
+	if airboat then
+		mins = mins * 0.5
+		maxs = maxs * 0.5
+		mins[3], maxs[3] = 0, 0
+	end
 
-                if is_airboat then 
-                    mins = mins * 0.5
-                    maxs = maxs * 0.5
-                    mins[3] = 0
-                    maxs[3] = 0
-                end
-
-                // so many points
-                positions[1] = Vector(mins[1], mins[2], mins[3])
-                positions[2] = Vector(mins[1], mins[2], maxs[3])
-                positions[3] = Vector(mins[1], maxs[2], mins[3])
-                positions[4] = Vector(maxs[1], mins[2], mins[3])
-                positions[5] = Vector(mins[1], maxs[2], maxs[3])
-                positions[6] = Vector(maxs[1], maxs[2], mins[3])
-                positions[7] = Vector(maxs[1], mins[2], maxs[3])
-                positions[8] = Vector(maxs[1], maxs[2], maxs[3])
-
-                local prop_inwater = false
-                local should_sleep = phys:GetVelocity():LengthSqr() < 1 and
-                    phys:GetAngleVelocity():LengthSqr() < 1 and not prop:IsPlayerHolding()
-                for _, pos in ipairs(positions) do
-                    local world_pos = prop:LocalToWorld(pos)
-                    if inWater(world_pos) then
-                        if is_airboat then
-                            phys:ApplyForceOffset(Vector(0, 0, phys:GetMass() * math.min(((waterHeight - world_pos[3]) * 0.75), 2)), world_pos)
-                            phys:ApplyForceCenter(phys:GetMass() * phys:GetVelocity() * -0.001)   //dampen very small bit for airboats
-                        else
-                            phys:ApplyForceOffset(Vector(0, 0, phys:GetMass() * (math.min(((waterHeight - world_pos[3]) * 0.2), 3))), world_pos)
-                            phys:ApplyForceCenter(phys:GetMass() * phys:GetVelocity() * -0.003)   //dampen a bit
-                        end
-                        phys:AddAngleVelocity(phys:GetAngleVelocity() * -0.01)
-                        prop_inwater = true
-                        //debugoverlay.Sphere(world_pos, 10, 0.1)
-                    end
-                end
-
-                if prop_inwater and should_sleep and phys:GetVelocity():LengthSqr() < 1 and
-                    phys:GetAngleVelocity():LengthSqr() < 1 then
-                    phys:Sleep()
-                end
-            end
-        end
-    end)
+	-- Damping is applied after each submerged corner, so preserve this order.
+	corners[1] = Vector(mins[1], mins[2], mins[3])
+	corners[2] = Vector(mins[1], mins[2], maxs[3])
+	corners[3] = Vector(mins[1], maxs[2], mins[3])
+	corners[4] = Vector(maxs[1], mins[2], mins[3])
+	corners[5] = Vector(mins[1], maxs[2], maxs[3])
+	corners[6] = Vector(maxs[1], maxs[2], mins[3])
+	corners[7] = Vector(maxs[1], mins[2], maxs[3])
+	corners[8] = Vector(maxs[1], maxs[2], maxs[3])
 end
+
+local function atRest(phys)
+	return phys:GetVelocity():LengthSqr() < 1 and phys:GetAngleVelocity():LengthSqr() < 1
+end
+
+local function applyBuoyancy(prop, phys, waterHeight, airboat)
+	sampleCorners(prop, airboat)
+	local submerged = false
+	local canSleep = atRest(phys) and not prop:IsPlayerHolding()
+	local lift = airboat and 0.75 or 0.2
+	local limit = airboat and 2 or 3
+	local drag = airboat and -0.001 or -0.003
+
+	for _, corner in ipairs(corners) do
+		local point = prop:LocalToWorld(corner)
+		if inWater(point) then
+			local force = phys:GetMass() * math.min((waterHeight - point[3]) * lift, limit)
+			phys:ApplyForceOffset(Vector(0, 0, force), point)
+			phys:ApplyForceCenter(phys:GetMass() * phys:GetVelocity() * drag)
+			phys:AddAngleVelocity(phys:GetAngleVelocity() * -0.01)
+			submerged = true
+		end
+	end
+
+	if submerged and canSleep and atRest(phys) then phys:Sleep() end
+end
+
+hook.Add("Think", "infmap_water_buoyancy", function()
+	local waterHeight = InfMap.water_height
+	for _, prop in ipairs(ents.FindByClass("prop_*")) do
+		local phys = prop:GetPhysicsObject()
+		if inWater(prop:GetPos()) and prop:IsOnFire() then prop:Extinguish() end
+		if not IsValid(phys) or phys:IsAsleep() then continue end
+
+		local airboat = prop:GetClass() == "prop_vehicle_airboat"
+		if not buoyantMaterials[phys:GetMaterial()] and not airboat then continue end
+
+		-- A long object can be partly submerged when its local Z extent is tiny.
+		local worldMin = prop:WorldSpaceAABB()
+		if worldMin[3] > waterHeight + 1 then continue end
+		applyBuoyancy(prop, phys, waterHeight, airboat)
+	end
+end)

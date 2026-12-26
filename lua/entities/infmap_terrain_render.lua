@@ -1,33 +1,30 @@
 AddCSLuaFile()
 
 ENT.Type = "anim"
---ENT.Base = ""
+ENT.Category = ""
+ENT.PrintName = ""
+ENT.Author = "Mee"
+ENT.Purpose = ""
+ENT.Instructions = ""
+ENT.Spawnable = false
 
-ENT.Category		= ""
-ENT.PrintName		= ""
-ENT.Author			= "Mee"
-ENT.Purpose			= ""
-ENT.Instructions	= ""
-ENT.Spawnable		= false
-
-if !InfMap or SERVER then return end
+if not InfMap or SERVER then return end
 
 InfMap.uv_scale = InfMap.uv_scale or 100
-local function add_quad(tab, p1, p2, p3, p4, n1, n2)
-	local tablen = #tab
 
-	// first tri
-	tab[tablen + 1] = {p1, 0, 			    0,	  		 	 n1}
-	tab[tablen + 2] = {p2, InfMap.uv_scale, 0,    			 n1}
-	tab[tablen + 3] = {p3, 0,	  			InfMap.uv_scale, n1}
-
-	// second tri
-	tab[tablen + 4] = {p3, 0, 	    		InfMap.uv_scale, n2}
-	tab[tablen + 5] = {p2, InfMap.uv_scale, 0,  		     n2}
-	tab[tablen + 6] = {p4, InfMap.uv_scale, InfMap.uv_scale, n2}
+local function appendQuad(triangles, a, b, c, d)
+	local first = (c - a):Cross(b - a):GetNormalized()
+	local second = (b - d):Cross(c - d):GetNormalized()
+	local n, uv = #triangles, InfMap.uv_scale
+	triangles[n + 1] = {a, 0,  0,  first}
+	triangles[n + 2] = {b, uv, 0,  first}
+	triangles[n + 3] = {c, 0,  uv, first}
+	triangles[n + 4] = {c, 0,  uv, second}
+	triangles[n + 5] = {b, uv, 0,  second}
+	triangles[n + 6] = {d, uv, uv, second}
 end
 
-function ENT:GenerateMesh(heightFunction, chunk, time)
+function ENT:GenerateMesh(heightFunction, chunk, delay)
 	local half = InfMap.megachunk_size
 	local resolution = InfMap.chunk_resolution
 	local side = half * resolution * 2
@@ -37,7 +34,7 @@ function ENT:GenerateMesh(heightFunction, chunk, time)
 	self.CHUNK_MIN, self.CHUNK_MAX = math.huge, -math.huge
 
 	self.COROUTINE = coroutine.create(function()
-		coroutine.wait(time)
+		coroutine.wait(delay)
 		if side * side * 6 > 65535 then error("Tile exceeds the vertex limit. Reduce chunk_resolution.") end
 
 		-- Keep only two rows. Shared corners have the same sample on both sides of a seam.
@@ -52,10 +49,7 @@ function ENT:GenerateMesh(heightFunction, chunk, time)
 				self.CHUNK_MIN = math.min(self.CHUNK_MIN, height)
 				self.CHUNK_MAX = math.max(self.CHUNK_MAX, height)
 				if previous and ix > 0 then
-					local a, b, c, d = previous[ix - 1], row[ix - 1], previous[ix], row[ix]
-					local n1 = (c - a):Cross(b - a):GetNormalized()
-					local n2 = (b - d):Cross(c - d):GetNormalized()
-					add_quad(triangles, a, b, c, d, n1, n2)
+					appendQuad(triangles, previous[ix - 1], row[ix - 1], previous[ix], row[ix])
 				end
 			end
 			previous = row
@@ -64,14 +58,33 @@ function ENT:GenerateMesh(heightFunction, chunk, time)
 	end)
 end
 
-local default_mat = Material("models/wireframe")
+local defaultMaterial = Material("models/wireframe")
+local function buildRenderMesh(tile, playerChunk)
+	local matrix = Matrix()
+	local offset = tile.CHUNK_OFFSET * InfMap.megachunk_size * 2 - playerChunk
+	matrix:SetTranslation(offset * InfMap.chunk_size * 2)
+
+	local result = Mesh()
+	mesh.Begin(result, MATERIAL_TRIANGLES, #tile.TRIANGLES / 3)
+	for _, vertex in ipairs(tile.TRIANGLES) do
+		mesh.Position(vertex[1])
+		mesh.TexCoord(0, vertex[2], vertex[3])
+		mesh.Normal(vertex[4])
+		mesh.UserData(1, 1, 1, 1)
+		mesh.AdvanceVertex()
+	end
+	mesh.End()
+	return {Mesh = result, Material = defaultMaterial, Matrix = matrix}
+end
+
 function ENT:Think()
-	local coro = self.COROUTINE
-	if not coro then return end
+	local generator = self.COROUTINE
+	if not generator then return end
 	local ply = LocalPlayer()
 	if not IsValid(ply) or not ply.CHUNK_OFFSET then return end
-	if coroutine.status(coro) == "suspended" then
-		local ok, reason = coroutine.resume(coro)
+
+	if coroutine.status(generator) == "suspended" then
+		local ok, reason = coroutine.resume(generator)
 		if not ok then
 			self.COROUTINE, self.TRIANGLES = nil, nil
 			ErrorNoHalt("[InfMap] Terrain tile " .. InfMap.ezcoord(self.CHUNK_OFFSET) .. " failed: " .. tostring(reason) .. "\n")
@@ -79,48 +92,38 @@ function ENT:Think()
 		return
 	end
 
-	local mat = Matrix()
-	mat:SetTranslation((self.CHUNK_OFFSET * InfMap.megachunk_size * 2 - ply.CHUNK_OFFSET) * InfMap.chunk_size * 2)
-	local result = Mesh()
-	mesh.Begin(result, MATERIAL_TRIANGLES, #self.TRIANGLES / 3)
-		for _, tri in ipairs(self.TRIANGLES) do
-			mesh.Position(tri[1])
-			mesh.TexCoord(0, tri[2], tri[3])
-			mesh.Normal(tri[4])
-			mesh.UserData(1, 1, 1, 1)
-			mesh.AdvanceVertex()
-		end
-	mesh.End()
-	self.RENDER_MESH = {Mesh = result, Material = default_mat, Matrix = mat}
+	-- Upload on the tick after the last row was generated.
+	self.RENDER_MESH = buildRenderMesh(self, ply.CHUNK_OFFSET)
 	self.TRIANGLES, self.COROUTINE = nil, nil
 	self:SetRenderBoundsWS(-InfMap.source_bounds, InfMap.source_bounds)
 	self:SetNoDraw(ply.CHUNK_OFFSET[3] > InfMap.render_max_height)
 end
 
 -- Keep the projected bounds inside Source's map even when a tile is far away.
-local sub_size = 100
+local projectionDistance = 100
 function ENT:SetLocalRenderBounds(eyePos, size)
-	local min = Vector(-size[1], -size[2], self.CHUNK_MIN)
-	local max = Vector( size[1],  size[2], self.CHUNK_MAX)
-	if max[3] - min[3] > 2^22 then return end
-	local prop_dir = self.RENDER_MESH.Matrix:GetTranslation() - eyePos
-	local scale = sub_size / math.max(sub_size, prop_dir:Length())
-	local center = eyePos + prop_dir * scale
-	self:SetRenderBounds(center + min * scale, center + max * scale)
+	local mins = Vector(-size[1], -size[2], self.CHUNK_MIN)
+	local maxs = Vector(size[1], size[2], self.CHUNK_MAX)
+	if maxs[3] - mins[3] > 2^22 then return end
+
+	local offset = self.RENDER_MESH.Matrix:GetTranslation() - eyePos
+	local scale = projectionDistance / math.max(projectionDistance, offset:Length())
+	local center = eyePos + offset * scale
+	self:SetRenderBounds(center + mins * scale, center + maxs * scale)
 end
 
 function ENT:GetRenderMesh()
-    if !self.RENDER_MESH then return end
-    return self.RENDER_MESH
+	if not self.RENDER_MESH then return end
+	return self.RENDER_MESH
 end
 
 function ENT:Initialize()
-    self:SetModel("models/Combine_Helicopter/helicopter_bomb01.mdl")
-    self:SetSolid(SOLID_NONE)
-    self:SetMoveType(MOVETYPE_NONE)
+	self:SetModel("models/Combine_Helicopter/helicopter_bomb01.mdl")
+	self:SetSolid(SOLID_NONE)
+	self:SetMoveType(MOVETYPE_NONE)
 	self:SetRenderMode(RENDERMODE_NORMAL)
-    self:SetNoDraw(true)
-    self:DrawShadow(false)
+	self:SetNoDraw(true)
+	self:DrawShadow(false)
 end
 
 function ENT:OnRemove()
