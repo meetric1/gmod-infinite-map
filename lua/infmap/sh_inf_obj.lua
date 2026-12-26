@@ -50,50 +50,62 @@ local function nondegenerate(a, b, c)
 	return (b - a):Cross(c - a):LengthSqr() >= 0.0001
 end
 
+-- Split only between triangles. The order of the resulting arrays also
+-- determines the batch IDs that clients receive from the server.
+local function append_triangle(batch, a, b, c)
+	local n = #batch
+	batch[n + 1], batch[n + 2], batch[n + 3] = a, b, c
+end
+
+local function cell_range(points, axis, half, width)
+	local low, high = points[1][axis], points[1][axis]
+	for i = 2, #points do
+		local value = points[i][axis]
+		low, high = math.min(low, value), math.max(high, value)
+	end
+	local first = math.floor((low + half) / width)
+	local last = math.floor((high + half) / width)
+	if first + 1 == first or last + 1 == last then error("invalid OBJ coordinate") end
+	return first, last
+end
+
+local function write_polygon(data, chunk, width, points)
+	local key = InfMap.ezcoord(chunk)
+	local shift = chunk * width
+	for i = 3, #points do
+		local a, b, c = points[1], points[i - 1], points[i]
+		if nondegenerate(a, b, c) then
+			local batches = data[key] or {}
+			data[key] = batches
+			local batch = batches[#batches]
+			if not batch or #batch + 3 > collision_limit then
+				batch = {}
+				batches[#batches + 1] = batch
+			end
+			append_triangle(batch, {pos = a - shift}, {pos = b - shift}, {pos = c - shift})
+		end
+	end
+end
+
 local function collision_writer(data)
 	local half = InfMap.chunk_size
 	local width, cell, visited = half * 2, {}, 0
 	local function split(points, axis)
 		if #points < 3 then return end
-		if axis <= 3 then
-			local low, high = points[1][axis], points[1][axis]
-			for i = 2, #points do
-				local v = points[i][axis]
-				low, high = math.min(low, v), math.max(high, v)
-			end
-			local first = math.floor((low + half) / width)
-			local last = math.floor((high + half) / width)
-			if first + 1 == first or last + 1 == last then error("invalid OBJ coordinate") end
-			for index = first, last do
-				cell[axis] = index
-				local polygon = points
-				if index ~= first then polygon = clip(polygon, axis, index * width - half, 1) end
-				if index ~= last then polygon = clip(polygon, axis, index * width + half, -1) end
-				split(polygon, axis + 1)
-			end
+		if axis > 3 then
+			visited = visited + 1
+			if visited % yield_quota == 0 then coroutine.yield() end
+			write_polygon(data, Vector(cell[1], cell[2], cell[3]), width, points)
 			return
 		end
 
-		visited = visited + 1
-		if visited % yield_quota == 0 then coroutine.yield() end
-		local chunk = Vector(cell[1], cell[2], cell[3])
-		local key = InfMap.ezcoord(chunk)
-		local shift = chunk * width
-		for i = 3, #points do
-			local a, b, c = points[1], points[i - 1], points[i]
-			if nondegenerate(a, b, c) then
-				local batches = data[key] or {{}}
-				data[key] = batches
-				local batch = batches[#batches]
-				if #batch + 3 > collision_limit then
-					batch = {}
-					batches[#batches + 1] = batch
-				end
-				local n = #batch
-				batch[n + 1] = {pos = a - shift}
-				batch[n + 2] = {pos = b - shift}
-				batch[n + 3] = {pos = c - shift}
-			end
+		local first, last = cell_range(points, axis, half, width)
+		for index = first, last do
+			cell[axis] = index
+			local polygon = points
+			if index ~= first then polygon = clip(polygon, axis, index * width - half, 1) end
+			if index ~= last then polygon = clip(polygon, axis, index * width + half, -1) end
+			split(polygon, axis + 1)
 		end
 	end
 	return split
@@ -130,55 +142,69 @@ local function vertex(token, positions, uvs, normals)
 	return {pos = pos, u = tex and tex[1], v = tex and -tex[2], normal = direction, userdata = tangent}
 end
 
+-- Reject the entire face on a bad index, even if its first triangle was valid.
+local function parse_face(text, positions, uvs, normals)
+	local face = {}
+	for token in text:gmatch("%S+") do
+		local v = vertex(token, positions, uvs, normals)
+		if not v then return end
+		face[#face + 1] = v
+	end
+	if #face >= 3 then return face end
+end
+
 local function parse_geometry(text, translation, render_faces, collision)
+	-- Indices are file-wide across o, g, usemtl and mtllib records.
 	local positions, uvs, normals = {}, {}, {}
 	local rotation = translation:GetAngles()
-	local write = collision and collision_writer(collision)
-	local active, material, line_number, rejected = nil, "", 0, 0
-	-- OBJ indices are file-wide, including across o, g, usemtl and mtllib records.
+	local write_collision = collision and collision_writer(collision)
+	local active, material = nil, ""
+
+	local function add_attribute(cmd, values)
+		local sx, sy, sz = values:match("^(%S+)%s*(%S*)%s*(%S*)")
+		local x, y, z = number(sx), number(sy), number(sz)
+		-- Reserve the index of an invalid record so later indices stay stable.
+		if cmd == "vt" then
+			uvs[#uvs + 1] = x and (y or sy == "") and Vector(x, y or 0) or false
+		elseif cmd == "vn" then
+			local normal = x and y and z and Vector(-x, z, y) or false
+			if normal and render_faces then normal:Rotate(rotation) end
+			normals[#normals + 1] = normal
+		else
+			positions[#positions + 1] = x and y and z and translation * Vector(-x, z, y) or false
+		end
+	end
+
+	local function write_triangle(a, b, c)
+		if not nondegenerate(a.pos, b.pos, c.pos) then return end
+		if render_faces then
+			if not active or #active + 3 > render_limit then
+				active = {material = material}
+				render_faces[#render_faces + 1] = active
+			end
+			append_triangle(active, a, b, c)
+		end
+		if write_collision then write_collision({a.pos, b.pos, c.pos}, 1) end
+	end
+
+	local line_number, rejected = 0, 0
 	for raw in text:gmatch("[^\r\n]+") do
 		line_number = line_number + 1
 		local line = raw:gsub("#.*$", "")
 		local cmd, rest = line:match("^%s*(%S+)%s*(.-)%s*$")
 		if cmd == "v" or cmd == "vt" or cmd == "vn" then
-			local sx, sy, sz = rest:match("^(%S+)%s*(%S*)%s*(%S*)")
-			local x, y, z = number(sx), number(sy), number(sz)
-			-- Invalid records still occupy an index, so later faces cannot silently shift.
-			if cmd == "vt" then
-				uvs[#uvs + 1] = x and (y or sy == "") and Vector(x, y or 0) or false
-			elseif cmd == "vn" then
-				local normal = x and y and z and Vector(-x, z, y) or false
-				if normal and render_faces then normal:Rotate(rotation) end
-				normals[#normals + 1] = normal
-			else
-				positions[#positions + 1] = x and y and z and translation * Vector(-x, z, y) or false
-			end
+			add_attribute(cmd, rest)
 		elseif cmd == "usemtl" then
 			material, active = rest, nil
 		elseif cmd == "f" then
-			local face = {}
-			for token in rest:gmatch("%S+") do
-				local v = vertex(token, positions, uvs, normals)
-				if not v then face = nil break end
-				face[#face + 1] = v
-			end
-			if not face or #face < 3 then
-				rejected = rejected + 1
-			else
+			local face = parse_face(rest, positions, uvs, normals)
+			if face then
+				-- Reverse the fan winding for the OBJ-to-Source axis conversion.
 				for i = 3, #face do
-					local a, b, c = face[i - 1], face[1], face[i]
-					if nondegenerate(a.pos, b.pos, c.pos) then
-						if render_faces then
-							if not active or #active + 3 > render_limit then
-								active = {material = material}
-								render_faces[#render_faces + 1] = active
-							end
-							local n = #active
-							active[n + 1], active[n + 2], active[n + 3] = a, b, c
-						end
-						if write then write({a.pos, b.pos, c.pos}, 1) end
-					end
+					write_triangle(face[i - 1], face[1], face[i])
 				end
+			else
+				rejected = rejected + 1
 			end
 		end
 		if line_number % yield_quota == 0 then coroutine.yield() end
@@ -195,33 +221,49 @@ local function remove_batches(key)
 	for _, ent in pairs(batches) do SafeRemoveEntity(ent) end
 end
 
+local function live_collider(ent)
+	return IsValid(ent) and not ent:IsMarkedForDeletion()
+end
+
+local function initialize_collider(collider, id, chunk, verts)
+	collider:SetModel("models/props_junk/CinderBlock01a.mdl")
+	collider:SetBatchID(id)
+	InfMap.prop_update_chunk(collider, chunk)
+	collider:Spawn()
+	if live_collider(collider) and collider:UpdateCollision(verts) then
+		return collider
+	end
+	SafeRemoveEntity(collider)
+end
+
+-- Stop allocating when the entity limit is exhausted. A single bad mesh,
+-- on the other hand, must not prevent the remaining batches from spawning.
+local function fill_batches(batches, data, chunk)
+	local failed
+	for id, verts in ipairs(data) do
+		if not live_collider(batches[id]) then
+			batches[id] = nil
+			local collider = ents.Create("infmap_obj_collider")
+			if not IsValid(collider) then return id end
+			local initialized = initialize_collider(collider, id, chunk, verts)
+			if initialized then
+				batches[id] = initialized
+			else
+				-- A spawn hook may already have supplied a replacement.
+				failed = id
+			end
+		end
+	end
+	return failed
+end
+
 local function ensure_batches(key, chunk, retry)
 	local data = InfMap.parsed_collision_data[key]
 	if not data then return end
 	local batches = InfMap.parsed_objects[key] or {}
 	InfMap.parsed_objects[key] = batches
-	local failed
-	for id, verts in ipairs(data) do
-		local collider = batches[id]
-		if not IsValid(collider) or collider:IsMarkedForDeletion() then
-			batches[id] = nil
-			collider = ents.Create("infmap_obj_collider")
-			if not IsValid(collider) then
-				failed = id
-				break
-			end
-			collider:SetModel("models/props_junk/CinderBlock01a.mdl")
-			collider:SetBatchID(id)
-			InfMap.prop_update_chunk(collider, chunk)
-			collider:Spawn()
-			if IsValid(collider) and not collider:IsMarkedForDeletion() and collider:UpdateCollision(verts) then
-				batches[id] = collider
-			else
-				SafeRemoveEntity(collider)
-				failed = id
-			end
-		end
-	end
+
+	local failed = fill_batches(batches, data, chunk)
 	if not failed then return end
 	if retry then
 		ErrorNoHalt("[InfMap] Failed to create OBJ collider " .. failed .. " in " .. key .. "\n")
@@ -292,6 +334,27 @@ local function clear_collision()
 	InfMap.parsed_collision_data = {}
 end
 
+local function install_collision(collision)
+	clear_collision()
+	InfMap.parsed_collision_data = collision
+	if SERVER then
+		hook.Add("PropUpdateChunk", "infmap_obj_spawn", update_membership)
+		hook.Add("EntityRemoved", "infmap_obj_removed", removed)
+		hook.Add("PostCleanupMap", "infmap_obj_cleanup", rebuild_occupied)
+		rebuild_occupied()
+	end
+end
+
+local function build_meshes(faces, materials, meshes)
+	for _, batch in ipairs(faces) do
+		local object = {mesh = Mesh(), material = materials[batch.material]}
+		meshes[#meshes + 1] = object
+		batch.material = nil
+		object.mesh:BuildFromTriangles(batch)
+		coroutine.yield()
+	end
+end
+
 local function destroy_meshes(objects)
 	for _, object in ipairs(objects) do object.mesh:Destroy() end
 end
@@ -324,26 +387,10 @@ function InfMap.parse_obj(object_name, translation, client_only, shaders)
 		local faces = CLIENT and client_only ~= 2 and {} or nil
 		local collision = client_only ~= 1 and {} or nil
 		parse_geometry(text, translation, faces, collision)
-		if faces then
-			local materials = parse_materials(object_name, shaders)
-			for _, batch in ipairs(faces) do
-				local obj = {mesh = Mesh(), material = materials[batch.material]}
-				meshes[#meshes + 1] = obj
-				batch.material = nil
-				obj.mesh:BuildFromTriangles(batch)
-				coroutine.yield()
-			end
-		end
-		if collision then
-			clear_collision()
-			InfMap.parsed_collision_data = collision
-			if SERVER then
-				hook.Add("PropUpdateChunk", "infmap_obj_spawn", update_membership)
-				hook.Add("EntityRemoved", "infmap_obj_removed", removed)
-				hook.Add("PostCleanupMap", "infmap_obj_cleanup", rebuild_occupied)
-				rebuild_occupied()
-			end
-		end
+		if faces then build_meshes(faces, parse_materials(object_name, shaders), meshes) end
+
+		-- Publish only after the last mesh has been built.
+		if collision then install_collision(collision) end
 		if faces then table.Add(InfMap.parsed_objects, meshes) end
 	end)
 	hook.Add("Think", name, function()
@@ -360,7 +407,6 @@ function InfMap.parse_obj(object_name, translation, client_only, shaders)
 end
 
 if CLIENT then
-	// render parsed objs
 	local ambient = render.GetLightColor(Vector())
 	local model_lights = {{
 		type = MATERIAL_LIGHT_DIRECTIONAL,
@@ -379,7 +425,7 @@ if CLIENT then
 		if sun and sun.direction then
 			model_lights[1].dir = -sun.direction
 		end
-		render.SetLocalModelLights(model_lights) // no lighting
+		render.SetLocalModelLights(model_lights)
 		render.ResetModelLighting(ambient[1], ambient[2], ambient[3])
 
 		cam.Start3D(InfMap.unlocalize_vector(EyePos(), LocalPlayer().CHUNK_OFFSET))

@@ -41,24 +41,30 @@ if SERVER then return end
 
 function ENT:Draw() end
 
--- A late join can receive any of the chunk, batch number and local geometry first.
+local max_attempts = 2
+
+local function load_batch(ent, chunk, verts)
+	if ent.LoadedBatch ~= verts then
+		ent.LoadedBatch = verts
+		ent.BatchReady = false
+		ent.BatchAttempts = 0
+		if not verts then ent:PhysicsDestroy() end
+	end
+	if not verts or ent.BatchReady or ent.BatchAttempts >= max_attempts then return end
+
+	ent.BatchAttempts = ent.BatchAttempts + 1
+	ent.BatchReady = ent:UpdateCollision(verts)
+	if not ent.BatchReady and ent.BatchAttempts == max_attempts then
+		ErrorNoHalt("[InfMap] Failed client OBJ batch " .. ent:GetBatchID() .. " in " .. InfMap.ezcoord(chunk) .. "\n")
+	end
+end
+
+-- The networked chunk, batch ID and local geometry can arrive in any order.
 function ENT:RefreshBatch()
 	local chunk = self.CHUNK_OFFSET
 	local batches = chunk and InfMap.parsed_collision_data[InfMap.ezcoord(chunk)]
-	local verts = batches and batches[self:GetBatchID()]
-	if self.LoadedBatch ~= verts then
-		self.LoadedBatch = verts
-		self.BatchReady = false
-		self.BatchAttempts = 0
-		if not verts then self:PhysicsDestroy() end
-	end
-	if verts and not self.BatchReady and self.BatchAttempts < 2 then
-		self.BatchAttempts = self.BatchAttempts + 1
-		self.BatchReady = self:UpdateCollision(verts)
-		if not self.BatchReady and self.BatchAttempts == 2 then
-			ErrorNoHalt("[InfMap] Failed client OBJ batch " .. self:GetBatchID() .. " in " .. InfMap.ezcoord(chunk) .. "\n")
-		end
-	end
+	load_batch(self, chunk, batches and batches[self:GetBatchID()])
+
 	local player = LocalPlayer()
 	local disabled = not self.BatchReady or not IsValid(player) or player.CHUNK_OFFSET ~= chunk
 	if self.BatchDisabled ~= disabled then
@@ -74,9 +80,8 @@ function ENT:Think()
 end
 
 hook.Add("PropUpdateChunk", "infmap_obj_client", function(ent, chunk, old)
-	if ent == LocalPlayer() and old ~= chunk then
-		for _, collider in ipairs(ents.FindByClass("infmap_obj_collider")) do
-			if collider.RefreshBatch then collider:RefreshBatch() end
-		end
+	if ent ~= LocalPlayer() or old == chunk then return end
+	for _, collider in ipairs(ents.FindByClass("infmap_obj_collider")) do
+		if collider.RefreshBatch then collider:RefreshBatch() end
 	end
 end)
