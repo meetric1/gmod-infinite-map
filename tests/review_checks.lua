@@ -1330,6 +1330,23 @@ do
         e.flush()
         return not e.InfMap.parsed_objects[key] and list[1].marked and #e.created==3
     end)
+    check("OBJ preserves a replacement created inside a chunk callback",function()
+        local e=colliderFixture(true)
+        local first,second=e.entity(),e.entity()
+        local original
+        e.hook.Add("PropUpdateChunk","other_addon",function(ent,chunk)
+            if ent:GetClass()~="infmap_obj_collider" or original then return end
+            original=ent
+            e.InfMap.prop_update_chunk(second,chunk)
+            ent.marked=true
+        end)
+        e.InfMap.prop_update_chunk(first,vec())
+        local list=e.InfMap.parsed_objects[key]
+        local replacement=list[1]
+        e.flush()
+        return original and original.marked and replacement and replacement~=original
+            and list[1]==replacement and not replacement.marked and #e.created==3
+    end)
     check("OBJ failed physics always leaves its body unused",function()
         local e=colliderFixture(false)
         local v=e.ents.Create("infmap_obj_collider")

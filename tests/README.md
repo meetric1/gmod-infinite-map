@@ -10,6 +10,16 @@ The runner checks chunk transitions, moving and stationary collision clones, coo
 
 The runner translates GLua operators, comments and `continue` statements for this checkout and uses small stand-ins for engine APIs. Update its file list and syntax adapter when adding modules or changing GLua syntax. Run the game checks below after modifying physics, rendering, replication or sound.
 
+## Comparing two revisions
+
+To check the loader and procedural math against the version before the refactor, pass the root of a separate checkout at `a1a00ed`.
+
+```sh
+lua tests/compare_versions.lua ../infmap-before
+```
+
+The comparison records both realms' file discovery, distribution and include order. It also checks binary floating-point results for noise and Gaussian samples with caching on and off, plus the arguments and call order of the fractal callbacks. Use a trusted checkout because this test executes its Lua code.
+
 ## Wiremod
 
 With a local [Wiremod](https://github.com/wiremod/wire) checkout, run the additional test with its root directory as the argument.
