@@ -14,7 +14,6 @@ end
 
 function ENT:Initialize()
 	self:SetSolid(SOLID_VPHYSICS)
-	self:SetMoveType(MOVETYPE_NONE)
 	self:EnableCustomCollisions(true)
 	self:DrawShadow(false)
 	-- SetNoDraw on the server would also prevent replication.
@@ -30,10 +29,13 @@ function ENT:UpdateCollision(verts)
 	if not self:PhysicsFromMesh(verts) then return false end
 	local phys = self:GetPhysicsObject()
 	if not IsValid(phys) then return false end
+	self:SetMoveType(MOVETYPE_VPHYSICS)
+	if SERVER then self:SetUnFreezable(true) end
 	phys:EnableMotion(false)
 	phys:SetMass(50000)
 	phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
 	phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
+	phys:AddGameFlag(FVPHYSICS_NO_PLAYER_PICKUP)
 	return true
 end
 

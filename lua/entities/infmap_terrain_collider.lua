@@ -69,7 +69,9 @@ end
 
 local function configureTerrain(ent, phys)
 	ent:SetSolid(SOLID_VPHYSICS)
-	ent:SetMoveType(MOVETYPE_NONE)
+	-- Vehicle wheels need VPhysics ground even when the body is frozen.
+	ent:SetMoveType(MOVETYPE_VPHYSICS)
+	if SERVER then ent:SetUnFreezable(true) end
 	ent:EnableCustomCollisions(true)
 	ent:DrawShadow(false)
 	ent:SetRenderMode(RENDERMODE_NONE) -- Invisible terrain must still be networked.
@@ -79,6 +81,7 @@ local function configureTerrain(ent, phys)
 	phys:SetMass(50000)
 	phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
 	phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
+	phys:AddGameFlag(FVPHYSICS_NO_PLAYER_PICKUP)
 end
 
 local maxAttempts = 3

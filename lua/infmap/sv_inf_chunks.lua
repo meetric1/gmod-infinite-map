@@ -30,6 +30,47 @@ local function move_ragdoll(ent, pos)
 	end
 end
 
+-- Vehicle:SetPos can leave the wheels in the previous chunk. The native
+-- Teleport input moves the whole suspension with the chassis in one step.
+local function teleport_vehicle(point, ent, pos)
+	point:SetKeyValue("target", "!activator")
+	point:InfMap_SetPos(pos)
+	point:SetAngles(ent:GetAngles())
+	point:Spawn()
+	point:Activate()
+	point:Input("Teleport", ent, ent)
+end
+
+local function move_vehicle(ent, pos)
+	local count = ent:GetPhysicsObjectCount()
+	if count <= 1 or ent:GetClass() == "prop_vehicle_airboat" then return false end
+
+	-- The group restores body zero (the chassis). A teleport can also reset
+	-- each wheel's linear velocity while leaving its spin intact.
+	local wheels = {}
+	for i = 1, count - 1 do
+		local body = ent:GetPhysicsObjectNum(i)
+		if IsValid(body) then
+			wheels[body] = {velocity = body:GetVelocity(), spin = body:GetAngleVelocity()}
+		end
+	end
+
+	local point = ents.Create("point_teleport")
+	if not IsValid(point) then return false end
+	local ok, err = pcall(teleport_vehicle, point, ent, pos)
+	if IsValid(point) then point:Remove() end
+	if not ok then ErrorNoHalt(err) end
+	if not IsValid(ent) then return true end
+	if ent:InfMap_GetPos():DistToSqr(pos) > 0.01 then return false end
+
+	for body, state in pairs(wheels) do
+		if not IsValid(body) then continue end
+		if body:GetVelocity() ~= state.velocity then body:SetVelocity(state.velocity) end
+		if body:GetAngleVelocity() ~= state.spin then body:SetAngleVelocity(state.spin) end
+	end
+	return true
+end
+
 local source_bounds = 2^14 - 64
 local function move_to_local_position(ent, pos)
 	if ent:GetParent():IsValid() then return end
@@ -39,6 +80,7 @@ local function move_to_local_position(ent, pos)
 	pos[2] = math.Clamp(pos[2], -source_bounds, source_bounds)
 	pos[3] = math.Clamp(pos[3], -source_bounds, source_bounds)
 
+	if ent:IsVehicle() and move_vehicle(ent, pos) then return end
 	if ent:IsRagdoll() then move_ragdoll(ent, pos) end
 	ent:InfMap_SetPos(pos)
 end

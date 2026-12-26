@@ -55,3 +55,15 @@ Use a disposable multiplayer `gm_infmap` session with only this addon. Set `sv_l
 5. Check swimming at world heights −6,000 and −20,000 and dry movement at 14,000. Float a vertical 200 × 10 × 10 plank centered 50 units above the water.
 6. Start a loop, disconnect and reconnect a listener, move the emitter out of range, stop it and return it. Each connected client should receive one stop and no new start. Repeat with a start and stop entirely out of range.
 7. Test both values of `infmap_legacy_planets`, reloading the map between runs. In legacy mode sector (−14, 4) produces a radius 1,125 Earth at chunk (−724, 208, 288). Check the rendered surface against the collision mesh.
+
+## Driven vehicles and camera transitions
+
+Use a private Sandbox session on `gm_infmap` with no other addons. For comparisons, keep the same tick rate, frame cap and view settings.
+
+1. Spawn the stock Jeep and Jalopy on flat terrain outside the metal spawn platform. Let each settle and then hold forward. Each should rest on its tires, accelerate and steer. Test the airboat separately as a control.
+2. Drive each car across X = ±10,000 and Y = ±10,000 in both directions. Check that the driver stays seated, the suspension follows the chassis and the car continues in the original direction without an upward launch. Test a passenger seat on a welded vehicle as well.
+3. For a quantitative check, capture the chassis and wheel physics objects immediately before and after the server wraps the vehicle. Compare each wheel's position relative to its chassis, linear velocity and spin. Check the third return value of `GetWheelContactPoint` after the next physics step. The native teleport clears contact during the wrap itself.
+4. Cross on foot and in noclip, then repeat in first-person vehicle view. Look for a jump forward followed by a frozen or backward frame. Compare world-space camera positions by adding the viewer's chunk offset times the chunk width to the raw render origin. The raw coordinate alone changes by a full chunk at a crossing.
+5. Repeat with third-person view and a custom render override. Both should keep their existing behavior. Switch views and leave the vehicle at the seam. Check that no temporary overrides or teleport points remain.
+
+The Lua tests use simulated engine calls. Native wheel contacts, interpolation and cockpit rendering require an in-game check.

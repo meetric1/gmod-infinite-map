@@ -66,7 +66,8 @@ end
 
 local function configurePlanet(planet, phys)
 	planet:SetSolid(SOLID_VPHYSICS)
-	planet:SetMoveType(MOVETYPE_NONE)
+	planet:SetMoveType(MOVETYPE_VPHYSICS)
+	if SERVER then planet:SetUnFreezable(true) end
 	planet:EnableCustomCollisions(true)
 	planet:DrawShadow(false)
 	planet:AddSolidFlags(FSOLID_FORCE_WORLD_ALIGNED)
@@ -75,6 +76,7 @@ local function configurePlanet(planet, phys)
 	phys:SetMass(50000)
 	phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
 	phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
+	phys:AddGameFlag(FVPHYSICS_NO_PLAYER_PICKUP)
 end
 
 local maxAttempts = 3

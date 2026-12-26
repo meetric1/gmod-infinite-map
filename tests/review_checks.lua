@@ -7,7 +7,7 @@ local files = {
     "autorun/!!inf_init", "entities/gmod_wire_expression2/core/custom/cl_infmap",
     "entities/infmap_clone", "entities/infmap_obj_collider", "entities/infmap_planet",
     "entities/infmap_terrain_collider", "entities/infmap_terrain_render",
-    "infmap/cl_inf_chunks", "infmap/cl_inf_detours", "infmap/sh_inf_chunks",
+    "infmap/cl_inf_chunks", "infmap/cl_inf_detours", "infmap/cl_inf_view", "infmap/sh_inf_chunks",
     "infmap/sh_inf_functions", "infmap/sh_inf_networking", "infmap/sh_inf_obj",
     "infmap/sh_inf_queries", "infmap/sh_inf_sound", "infmap/sv_inf_chunks", "infmap/sv_inf_detours",
     "infmap/gm_infmap/cl_planets_visual", "infmap/gm_infmap/cl_terrain_visual",
@@ -1190,6 +1190,106 @@ check("pulley lead wrap and detach beyond seam",function()
  e.hooks.infinite_chunkmove()
  return a.pos==vec(-10000) and b.pos==vec(-9980) and a.CHUNK_OFFSET==vec(1) and b.CHUNK_OFFSET==vec(1)
 end)
+-- A normal vehicle SetPos can leave the wheels behind. The native teleport
+-- moves every body together but can clear wheel velocity.
+local function vehicleWrap(class,mode,direction)
+    local e=env(true)
+    e.MOVETYPE_VPHYSICS=6
+    local origin,chunk=vec(direction*10005,800,-12),vec(direction)
+    local car=e.entity(origin)
+    local chassis=e.entity(origin)
+    local wheels={}
+    chassis.velocity,chassis.IsMoveable=vec(direction*620,8,1),yes
+    chassis.IsCollisionEnabled=yes
+    chassis.GetFrictionSnapshot=function() return {} end
+    car.class,car.IsVehicle,car.angle=class,yes,0.74
+    car.GetDriver=function() return e.ply end
+    car.GetMoveType=function() return e.MOVETYPE_VPHYSICS end
+    car.GetPhysicsObjectCount=function() return #wheels+1 end
+    car.GetPhysicsObject=function() return chassis end
+    car.GetPhysicsObjectNum=function(_,i) return i==0 and chassis or wheels[i] end
+    car.GetVelocity=function() return chassis.velocity end
+    car.GetWheelCount=function() error("wheel controller unavailable on a passenger seat") end
+    e.ply.IsPlayer=yes
+    e.ply.GetWeapons=function() return {} end
+    for i=1,mode=="seat" and 0 or 4 do
+        local offset=vec(i<=2 and 43 or -48,i%2==0 and 32 or -32,15+i)
+        local wheel=e.entity(origin+offset)
+        wheels[i]=wheel
+        wheel.IsCollisionEnabled,wheel.GetFrictionSnapshot=yes,chassis.GetFrictionSnapshot
+        wheel.velocity,wheel.spin=chassis.velocity+vec(0,0,i),vec(0,1970-i,0)
+        wheel.offset,wheel.initialV,wheel.initialSpin=offset,wheel.velocity,wheel.spin
+        wheel.velocityWrites,wheel.spinWrites=0,0
+        function wheel:GetAngleVelocity() return self.spin end
+        function wheel:SetAngleVelocity(v) self.spinWrites,self.spin=self.spinWrites+1,v end
+        function wheel:SetVelocity(v) self.velocityWrites,self.velocity=self.velocityWrites+1,v end
+        function wheel:InfMap_SetPos() error("wheel teleport must go through the vehicle") end
+    end
+    local attempts,direct,native,point=0,0,0
+    function car:InfMap_SetPos(pos)
+        direct=direct+1
+        self.pos,chassis.pos,chassis.velocity=pos,pos,vec()
+    end
+    e.ents.Create=function(kind)
+        assert(kind=="point_teleport")
+        attempts=attempts+1
+        if mode=="missing" then return {invalid=true,IsValid=no} end
+        point=e.entity()
+        function point:SetKeyValue(k,v) assert(k=="target" and v=="!activator") self.target=v end
+        function point:Spawn() self.spawned=true end
+        function point:Activate() self.active=self.spawned end
+        function point:Remove() self.invalid=true end
+        function point:Input(input,activator,caller)
+            assert(input=="Teleport" and activator==car and caller==car)
+            assert(self.active and self.target=="!activator" and self.angle==car.angle)
+            native=native+1
+            local delta=self.pos-car.pos
+            car.pos,chassis.pos,chassis.velocity=self.pos,self.pos,vec()
+            for _,wheel in ipairs(wheels) do
+                wheel.pos=wheel.pos+delta
+                if mode=="reset" then wheel.velocity=vec() end
+                if mode=="spin" then wheel.spin=vec() end
+            end
+            return true
+        end
+        return point
+    end
+    e.props={car}
+    e.timers.infinite_chunkmove_update()
+    e.hooks.infinite_chunkmove()
+    if car:GetPos()~=origin or car.CHUNK_OFFSET~=chunk or e.ply.CHUNK_OFFSET~=chunk
+        or chassis.pos~=car.pos or car:GetVelocity()~=vec(direction*620,8,1) then return false,"chassis or driver" end
+    if mode=="airboat" or mode=="seat" then return attempts==0 and direct==1 end
+    if mode=="missing" then return attempts==1 and direct==1 and native==0 end
+    if direct~=0 or attempts~=1 or native~=1 then return false,"expected one native teleport" end
+    if e.IsValid(point) and not point.marked then return false,"leaked point_teleport" end
+    for i,wheel in ipairs(wheels) do
+        if wheel.pos~=car.pos+wheel.offset or wheel.velocity~=wheel.initialV
+            or wheel.spin~=wheel.initialSpin then return false,"wheel "..i end
+        if wheel.velocityWrites~=(mode=="reset" and 1 or 0) or wheel.spinWrites~=(mode=="spin" and 1 or 0)
+            then return false,"unexpected velocity writes" end
+    end
+    return true
+end
+check("Jeep wrap restores lost wheel velocity and removes its teleport point",function()
+    return vehicleWrap("prop_vehicle_jeep","reset",1)
+end)
+check("Negative Jeep wrap restores lost wheel spin only",function()
+    return vehicleWrap("prop_vehicle_jeep","spin",-1)
+end)
+check("Jeep wrap preserves existing wheel motion without rewriting it",function()
+    return vehicleWrap("prop_vehicle_jeep","unchanged",1)
+end)
+check("Jeep wrap falls back once when point_teleport cannot spawn",function()
+    return vehicleWrap("prop_vehicle_jeep","missing",1)
+end)
+check("Airboat wrap bypasses native wheel handling despite its four virtual wheels",function()
+    return vehicleWrap("prop_vehicle_airboat","airboat",1)
+end)
+check("Passenger pod wraps without using a wheel controller",function()
+    return vehicleWrap("prop_vehicle_prisoner_pod","seat",-1)
+end)
+
 local function physicsFixture()
  local e=env(true)
  local item=e.entity()
@@ -1315,8 +1415,13 @@ do
         return #built==2 and built[1]==65535 and built[2]==3 and destroyed==2,table.concat(built,",")
     end)
 
-    local function colliderFixture(server)
+    local function meshFixture(server,kind)
         local e=realm(server)
+        e.render,e.cam={},{}
+        e.MOVETYPE_NONE,e.MOVETYPE_VPHYSICS,e.SOLID_VPHYSICS=0,6,6
+        e.FVPHYSICS_CONSTRAINT_STATIC="constraint_static"
+        e.FVPHYSICS_NO_SELF_COLLISIONS="no_self_collisions"
+        e.FVPHYSICS_NO_PLAYER_PICKUP="no_player_pickup"
         e.time,e.queue,e.logs,e.created=0,{},{},{}
         e.CurTime=function() return e.time end
         e.ErrorNoHalt=function(msg) e.logs[#e.logs+1]=msg end
@@ -1336,7 +1441,7 @@ do
             v.invalid=true
         end
         loadModule(e,"infmap/sh_inf_networking")
-        loadModule(e,"entities/infmap_obj_collider")
+        loadModule(e,"entities/"..kind)
         e.ents.Create=function(class)
             if e.failure=="create" then return nil end
             local v=e.entity()
@@ -1349,24 +1454,79 @@ do
             end
             v.NetworkVarNotify=noop
             v:SetupDataTables()
-            v.SetSolid,v.SetMoveType,v.EnableCustomCollisions,v.DrawShadow=noop,noop,noop,noop
+            function v:SetSolid(solid) self.solidType=solid end
+            function v:SetMoveType(mode) self.moveType=mode end
+            function v:EnableCustomCollisions(b) self.customMesh=b end
+            if server then function v:SetUnFreezable(b) self.unfreezable=b end end
+            v.DrawShadow=noop
             v.SetRenderMode,v.AddSolidFlags,v.AddFlags=noop,noop,noop
             function v:SetNoDraw(b) self.hidden=b end
             function v:SetNotSolid(b) self.disabled=b end
             function v:Spawn() self:Initialize() if e.failure=="pending" then self.marked=true end end
-            function v:PhysicsDestroy() self.geometry=nil end
+            function v:PhysicsDestroy() self.geometry,self.body=nil,nil end
             function v:PhysicsFromMesh(verts)
                 self.builds=(self.builds or 0)+1
                 if e.failure=="mesh" then return nil end
                 self.geometry=verts
+                self.body={flags={},SetMass=noop}
+                function self.body:EnableMotion(b) self.motion=b end
+                function self.body:AddGameFlag(flag) self.flags[flag]=true end
                 return true
             end
             function v:GetPhysicsObject()
                 if e.failure=="body" then return {invalid=true} end
-                return {EnableMotion=noop,SetMass=noop,AddGameFlag=noop}
+                return self.body
             end
             return v
         end
+        return e
+    end
+
+    -- Source's wheel filter checks the entity move type. The mesh must still
+    -- be immobile and the addon must veto contacts across chunk boundaries.
+    for _,kind in ipairs({"infmap_terrain_collider","infmap_planet","infmap_obj_collider"}) do
+        for _,server in ipairs({true,false}) do
+            local label=server and "server" or "client"
+            check(kind.." "..label.." uses frozen VPhysics and filters vehicle contacts",function()
+                local e=meshFixture(server,kind)
+                loadModule(e,"infmap/sh_inf_chunks")
+                loadModule(e,"infmap/gm_infmap/sh_collider_functions")
+                local mesh,jeep=e.ents.Create(kind),e.entity()
+                jeep.class,jeep.IsVehicle="prop_vehicle_jeep",yes
+                local chunk=vec(1)
+                e.ply.CHUNK_OFFSET=chunk
+                e.InfMap.set_chunk_collision(mesh,chunk)
+                local verts={{pos=vec()},{pos=vec(100)},{pos=vec(0,100)}}
+                if kind=="infmap_obj_collider" then
+                    e.InfMap.parsed_collision_data={[e.InfMap.ezcoord(chunk)]={verts}}
+                    mesh:SetBatchID(1)
+                elseif kind=="infmap_planet" then
+                    mesh:SetPlanetRadius(1125)
+                    mesh.RENDER_MESH={} -- Only exercise the physics build.
+                else
+                    e.InfMap.height_function=function() return 0 end
+                end
+                mesh:Spawn()
+                if server and kind=="infmap_obj_collider" then mesh:UpdateCollision(verts) end
+                local body=mesh:GetPhysicsObject()
+                if not body or #mesh.geometry<3 or mesh.disabled then return false,"missing mesh" end
+                if mesh.moveType~=e.MOVETYPE_VPHYSICS or mesh.solidType~=e.SOLID_VPHYSICS
+                    or not mesh.customMesh or body.motion~=false
+                    or not body.flags[e.FVPHYSICS_NO_SELF_COLLISIONS]
+                    or not body.flags[e.FVPHYSICS_CONSTRAINT_STATIC] then return false,"physics setup" end
+                if (server and not mesh.unfreezable) or not body.flags[e.FVPHYSICS_NO_PLAYER_PICKUP]
+                    or e.hooks.infinite_chunkclone_pickup(e.ply,mesh)~=false then return false,"pickup protection" end
+                local collide=e.hooks.infinite_shouldcollide
+                if not mesh:GetCustomCollisionCheck() or collide(jeep,mesh)~=false
+                    or collide(mesh,jeep)~=false then return false,"adjacent chunk" end
+                e.InfMap.set_chunk_collision(jeep,chunk)
+                return collide(jeep,mesh)==nil and collide(mesh,jeep)==nil
+            end)
+        end
+    end
+
+    local function colliderFixture(server)
+        local e=meshFixture(server,"infmap_obj_collider")
         if server then loadObj(e,vertices..("f 1 2 3\n"):rep(2501),2) else e.InfMap.parsed_collision_data={} end
         return e
     end
@@ -1593,6 +1753,136 @@ check("Underwater fire is extinguished even on sleeping props",function()
     end
     return true
 end)
+
+do
+    local function viewFixture()
+        local e=realm(false)
+        local p=e.ply
+        e.frame,e.dt,e.mode=0,.01,2
+        e.MOVETYPE_WALK,e.MOVETYPE_NOCLIP=2,8
+        e.FrameNumber=function() return e.frame end
+        e.FrameTime=function() return e.dt end
+        e.engine={TickInterval=function() return .015 end}
+        e.GetViewEntity=function() return e.external or p end
+        e.EyePos=function() return e.eye end
+        p.GetMoveType=function() return e.mode end
+        p.GetVelocity=function() return e.velocity end
+        p.InVehicle=function() return e.car~=nil end
+        p.GetVehicle=function() return e.car end
+        p.Alive=yes
+        e.util.TraceHull=function() return {Hit=e.blocked} end
+        e.cam={Start3D=function(pos) e.camera=pos end,End3D=function() e.camera=nil end}
+        loadModule(e,"infmap/cl_inf_view")
+        function e.view(x,chunk,duplicate)
+            if not duplicate then e.frame=e.frame+1 end
+            p.CHUNK_OFFSET=vec(chunk)
+            local eye=vec(x)
+            function eye:Add(v) for axis=1,3 do self[axis]=self[axis]+v[axis] end end
+            if e.car then
+                e.car.pos,e.car.CHUNK_OFFSET=vec(x),vec(chunk)
+                assert(e.events.CalcVehicleView.infmap_vehicle_view(e.car,p,{origin=eye})==nil)
+            else
+                assert(e.events.CalcView.infmap_seam_view(p,eye)==nil)
+            end
+            e.eye=eye
+            return eye[1]
+        end
+        return e
+    end
+
+    check("Walk and noclip bridge a seam once per frame and release on reversal",function()
+        for _,sign in ipairs({1,-1}) do
+            local e=viewFixture()
+            e.mode=sign==1 and e.MOVETYPE_WALK or e.MOVETYPE_NOCLIP
+            e.velocity=vec(sign*200)
+            e.view(sign*9998,0)
+            assert(e.view(-sign*9996,sign)==-sign*10000)
+            assert(e.view(-sign*9996,sign,true)==-sign*10000)
+            assert(e.view(-sign*9996,sign)==-sign*9998)
+            e.velocity=-e.velocity
+            assert(e.view(-sign*9999,sign)==-sign*9999)
+        end
+        return true
+    end)
+
+    check("View correction ignores teleports, frame gaps and external cameras",function()
+        for _,cause in ipairs({"gap","external","mode","teleport","distance"}) do
+            local e=viewFixture()
+            e.velocity=vec(200)
+            e.view(9998,0)
+            if cause=="gap" then e.frame=e.frame+1 end
+            if cause=="external" then e.external={} end
+            if cause=="mode" then e.mode=e.MOVETYPE_NOCLIP end
+            local x=cause=="distance" and -9900 or -9996
+            assert(e.view(x,cause=="teleport" and 2 or 1)==x,cause)
+        end
+        return true
+    end)
+
+    local function carFixture()
+        local e=viewFixture()
+        local car=e.entity()
+        e.car,car.class=car,"prop_vehicle_jeep"
+        car.GetNoDraw,car.GetThirdPersonMode=no,no
+        car.DrawModel=function() e.drawn=e.camera end
+        e.view(9940,0)
+        e.view(9944,0)
+        return e,car,e.events.RenderScene.infmap_vehicle_view,e.events.PostRender.infmap_vehicle_view
+    end
+
+    check("First-person cockpit stays aligned and only its own override is cleared",function()
+        local e,car,render,finish=carFixture()
+        assert(e.view(-9992,1)==-10052 and e.view(-9992,1,true)==-10052)
+        render(vec())
+        assert(not car.RenderOverride)
+        render(e.eye)
+        car:RenderOverride()
+        assert(e.drawn==vec(-9992) and not e.camera)
+        finish()
+        assert(not car.RenderOverride)
+        e.view(-9992,1)
+        render(e.eye)
+        assert(car.RenderOverride)
+        car.RenderOverride=noop
+        finish()
+        return car.RenderOverride==noop
+    end)
+
+    check("Vehicle view absorbs the interpolation restart and releases on a real reversal",function()
+        local e=carFixture()
+        -- At 400 units/s and 100 FPS the view should advance four units per frame.
+        local prev=9944-20000
+        for i=1,14 do
+            local x=e.view(-9992,1)
+            assert(math.abs(x-prev-4)<0.0001)
+            prev=x
+        end
+        for _,raw in ipairs({-9962,-9969,-9971}) do
+            local x=e.view(raw,1)
+            assert(math.abs(x-prev-4)<0.0001)
+            prev=x
+        end
+        return e.view(-9976,1)==-9976
+    end)
+
+    check("Vehicle view skips obstructed paths, third person, custom models and stale frames",function()
+        for _,cause in ipairs({"blocked","third","override","other","stale","changed"}) do
+            local e,car,render,finish=carFixture()
+            if cause=="blocked" then e.blocked=true end
+            if cause=="third" then car.GetThirdPersonMode=yes end
+            if cause=="override" then car.RenderOverride=noop end
+            if cause=="other" then car.class="prop_vehicle_prisoner_pod" end
+            local pos=e.view(-9992,1)
+            if cause=="stale" then e.frame=e.frame+1
+            elseif cause=="changed" then e.car=e.entity()
+            else assert(pos==-9992,cause) end
+            render(e.eye)
+            assert(car.RenderOverride==(cause=="override" and noop or nil),cause)
+            finish()
+        end
+        return true
+    end)
+end
 
 print(("%d checks, %d passed, %d failed, %d test errors"):format(n,n-failed-errors,failed,errors))
 os.exit(errors>0 and 2 or failed>0 and 1 or 0)
