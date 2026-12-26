@@ -1,4 +1,6 @@
-if string.Explode("_", string.lower(game.GetMap()))[2] != "infmap" then return end	// initialize infinite map code on maps with 'infmap' as the second word
+-- Only maps whose second name component is "infmap" use these detours.
+local map_name = string.lower(game.GetMap())
+if string.Explode("_", map_name)[2] ~= "infmap" then return end
 
 AddCSLuaFile()
 
@@ -6,67 +8,39 @@ InfMap = InfMap or {}
 InfMap.chunk_size = 10000
 InfMap.source_bounds = Vector(1, 1, 1) * math.pow(2, 14)
 
-// Add required files for clients
+local function send_to_clients(path, prefix)
+	if prefix ~= "sv" then AddCSLuaFile(path) end
+end
+
+local function load_in_realm(path, prefix)
+	if (CLIENT and prefix ~= "sv") or (SERVER and prefix ~= "cl") then
+		include(path)
+	end
+end
+
+-- The server distributes map files first. Both realms must finish loading
+-- the shared base before including any map-specific code.
+local function visit_folder(dir, visit, map_first)
+	local files, folders = file.Find(dir .. "*", "LUA")
+
+	local function visit_map()
+		for _, folder in ipairs(folders or {}) do
+			if string.lower(folder) == map_name then
+				visit_folder(dir .. folder .. "/", visit, map_first)
+			end
+		end
+	end
+
+	if map_first then visit_map() end
+	for _, name in ipairs(files or {}) do
+		visit(dir .. name, string.lower(string.sub(name, 1, 2)))
+	end
+	if not map_first then visit_map() end
+end
+
 if SERVER then
 	resource.AddWorkshop("2905327911")
-
-	// Load the files
-	local function loadfolder(dir)
-		local files, dirs = file.Find(dir .. "*","LUA")
-
-		// reoccur in directory
-		if dirs then
-			for _, d in ipairs(dirs) do
-				// only open lua that client or the map name (infmap lua loading during map load)
-				local low_d = string.lower(d)
-				if low_d == string.lower(game.GetMap()) then
-					loadfolder(dir .. d .. "/")
-				end
-			end
-		end
-
-		// load files
-		if files then
-			for _, f in ipairs(files) do
-				local prefix = string.lower(string.sub(f, 1, 2))
-				if prefix != "sv" then
-					AddCSLuaFile(dir .. f)
-					//print("Loaded ", f)
-				end
-			end
-		end
-	end
-
-	loadfolder("infmap/")
+	visit_folder("infmap/", send_to_clients, true)
 end
 
-// Load the files
-local function openfolder(dir)
-	local files, dirs = file.Find(dir .. "*","LUA")
-
-	// initialize files
-	if files then
-		for _, f in ipairs(files) do
-			local prefix = string.lower(string.sub(f, 1, 2))
-			local valid = 		   (CLIENT and prefix != "sv")
-			local valid = valid or (SERVER and prefix != "cl")
-			if valid then
-				include(dir .. f)
-				//print("Initialized ", f)
-			end
-		end
-	end
-
-	// reoccur in directory
-	if dirs then
-		for _, d in ipairs(dirs) do
-			// only open lua that is server, client or the map name (infmap lua loading during map load)
-			local low_d = string.lower(d)
-			if low_d == string.lower(game.GetMap()) then
-				openfolder(dir .. d .. "/")
-			end
-		end
-	end
-end
-
-openfolder("infmap/")
+visit_folder("infmap/", load_in_realm, false)
