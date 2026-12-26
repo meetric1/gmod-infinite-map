@@ -104,6 +104,22 @@ for _, enabled in ipairs({false, true, true, false}) do
 end
 print(("PASS  %d exact noise and Gaussian comparisons"):format(comparisons))
 
+-- Cover low-byte wraparound in the doubled gradient table. Sample both
+-- sides of each lattice cell, including ties between two of the three axes.
+local start = comparisons
+local g2, g3 = (3 - math.sqrt(3)) / 6, 1 / 6
+for i = 0, 255 do
+    for j = 0, 255 do
+        local a, b = (i + j) * g2, (i + j + 2) * g2
+        compare("Noise2D", i - a + 0.07, j - a + 0.11)
+        compare("Noise2D", i + 1 - b - 0.07, j + 1 - b - 0.11)
+        a, b = (i + j) * g3, (i + j + 3) * g3
+        compare("Noise3D", i - a + 0.125, j - a + 0.125, -a + 0.25)
+        compare("Noise3D", i + 1 - b - 0.25, j + 1 - b - 0.125, 1 - b - 0.125)
+    end
+end
+print(("PASS  %d exact lattice comparisons"):format(comparisons - start))
+
 local function fractal(lib, name, direction, iterations)
     local calls = {}
     local function observe(...)

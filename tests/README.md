@@ -20,6 +20,20 @@ lua tests/compare_versions.lua ../infmap-before
 
 The comparison records both realms' file discovery, distribution and include order. It also checks binary floating-point results for noise and Gaussian samples with caching on and off, plus the arguments and call order of the fractal callbacks. Use a trusted checkout because this test executes its Lua code.
 
+## Generation benchmark
+
+Run the benchmark in a fresh Lua 5.4 process from each checkout. Use the same runner for every revision. For example, from this branch with the earlier checkout at `../infmap-before`, run the following commands in a POSIX shell.
+
+```sh
+runner="$PWD/tests/review_checks.lua"
+lua "$runner" --benchmark
+(cd ../infmap-before && lua "$runner" --benchmark)
+```
+
+This mode runs the cloud hook and 25 terrain tiles with simulated engine calls. It checks the workload, including 1,267,209 cloud rectangles and 540,000 mesh vertices. It reports elapsed times for each phase and their sum. Compare medians across repeated runs and alternate the order of the checkouts. Use the median of the individual sums for the combined time.
+
+The phases run sequentially here. In the game they overlap, and actual rendering, physics and networking also affect frame times.
+
 ## Wiremod
 
 With a local [Wiremod](https://github.com/wiremod/wire) checkout, run the additional test with its root directory as the argument.

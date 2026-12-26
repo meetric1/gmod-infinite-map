@@ -165,6 +165,67 @@ local function realm(server)
     loadModule(e,"infmap/sh_inf_queries")
     return e
 end
+-- The benchmark and opacity check exercise the actual client hooks. Only the
+-- engine calls are stubbed. Running one scanline at a time preserves the yields.
+local function generationClient()
+    local e = realm(false)
+    local function object(fields)
+        return setmetatable(fields or {}, {__index=function() return noop end})
+    end
+    e.render, e.cam, e.surface, e.mesh = object(), object(), object(), object()
+    e.Mesh = function() return object() end
+    e.Matrix, e.Material, e.CreateMaterial = e.Mesh, noop, noop
+    e.GetRenderTarget = function() return {GetName=noop} end
+    e.CurTime, e.Angle = os.clock, vec
+    e.coroutine = setmetatable({wait=noop}, {__index=coroutine})
+    loadModule(e, "infmap/gm_infmap/sh_collider_functions")
+    loadModule(e, "infmap/gm_infmap/cl_terrain_visual")
+    loadModule(e, "entities/infmap_terrain_render")
+    return e
+end
+
+if arg[1] == "--benchmark" then
+    local e = generationClient()
+    local noise, cloud = e.InfMap.simplex, e.hooks.infmap_clouds
+    local sample2, sample3 = noise.Noise2D, noise.Noise3D
+    local count2, count3, draws, heights, vertices = 0, 0, 0, 0, 0
+    noise.Noise2D = function(...) count2=count2+1 return sample2(...) end
+    noise.Noise3D = function(...) count3=count3+1 return sample3(...) end
+    e.surface.DrawRect = function() draws=draws+1 end
+    e.mesh.AdvanceVertex = function() vertices=vertices+1 end
+    local function height(x, y)
+        heights = heights + 1
+        return e.InfMap.height_function(x, y)
+    end
+
+    local start = os.clock()
+    for frame=1,515 do cloud(false, false) end
+    local clouds = os.clock() - start
+
+    start = os.clock()
+    local tiles = {}
+    for y=-2,2 do
+        for x=-2,2 do
+            local tile = setmetatable({
+                CHUNK_OFFSET=vec(x,y), SetRenderBoundsWS=noop, SetNoDraw=noop
+            }, {__index=e.ENT})
+            tile:GenerateMesh(height, vec(x*20,y*20), 0)
+            tiles[#tiles+1] = tile
+        end
+    end
+    for frame=1,40 do
+        for _, tile in ipairs(tiles) do tile:Think() end
+    end
+    local terrain = os.clock() - start
+    print(("Clouds %.3fs, %d 2D samples, %d 3D samples, %d draws"):format(clouds, count2, count3, draws))
+    print(("Terrain %.3fs, %d heights, %d vertices"):format(terrain, heights, vertices))
+    print(("Combined %.3fs"):format(clouds + terrain))
+    assert(count2 == 262144 and count3 == 2621440 and draws == 1267209, "Cloud workload changed")
+    assert(heights == 93025 and vertices == 540000, "Terrain workload changed")
+    for _, tile in ipairs(tiles) do assert(tile.RENDER_MESH, "Incomplete tile") end
+    return
+end
+
 local s, c = realm(true), realm(false)
 local map = s.InfMap
 check("Ordinary coordinate round trips",function()
@@ -1441,6 +1502,26 @@ do
     end)
 end
 end
+
+check("Cloud opacity rounds down, merges equal spans and flushes the last pixel", function()
+    local e = generationClient()
+    -- Cancel the layer bias so each requested opacity comes from the detail sample.
+    local values = {[0]=-2, 0, 0.75, 1, 1.75, 254.75, 255, 256, [511]=128.5}
+    e.InfMap.simplex.Noise2D = function(x)
+        return (values[math.floor(x*7+0.5)] or 0)/128 - 1
+    end
+    e.InfMap.simplex.Noise3D = function(_, _, z) return math.floor(z*50+0.5)*0.015 end
+    local spans, alpha = {}, nil
+    e.surface.SetDrawColor = function(_, _, _, a) alpha=a end
+    e.surface.DrawRect = function(x, y, width, height)
+        assert(y==0 and height==1)
+        spans[#spans+1] = ("%d/%d/%d"):format(x, width, alpha)
+    end
+    e.hooks.infmap_clouds(false, false)
+    -- Each entry encodes the starting X, span width and alpha of a draw call.
+    local expected = "3/2/1 5/1/254 6/2/255 511/1/128"
+    return table.concat(spans, " ") == string.rep(expected, 10, " ")
+end)
 
 print(("%d checks, %d passed, %d failed, %d test errors"):format(n,n-failed-errors,failed,errors))
 os.exit(errors>0 and 2 or failed>0 and 1 or 0)
