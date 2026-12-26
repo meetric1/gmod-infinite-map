@@ -49,6 +49,18 @@ end
 if SERVER then
 	util.AddNetworkString("inf_ent_networksound")
 	util.AddNetworkString("inf_ent_stopsound")
+	util.AddNetworkString("inf_ent_soundready")
+
+	// A player can enter player.GetAll() while net.ReadEntity still resolves
+	// the emitter to NULL on their client. Keep loops pending until its first
+	// entity snapshot and local chunk offset have arrived.
+	local loading = {}
+	hook.Add("PlayerInitialSpawn", "infmap_sound_join", function(ply)
+		if !ply:IsBot() then loading[ply] = true end
+	end)
+	net.Receive("inf_ent_soundready", function(_, ply)
+		loading[ply] = nil
+	end)
 
 	local EntityMT = FindMetaTable("Entity")
 	local SoundMT = FindMetaTable("CSoundPatch")
@@ -57,7 +69,7 @@ if SERVER then
 	local loops = {}
 	local patches = setmetatable({}, {__mode = "k"})
 
-	local function send_start(ply, data)
+	local function send_start(ply, data, tracked)
 		net.Start("inf_ent_networksound")
 		net.WriteEntity(data.Entity)
 		net.WriteString(data.OriginalSoundName)
@@ -68,6 +80,9 @@ if SERVER then
 		net.WriteUInt(data.Flags or 0, 16)
 		net.WriteUInt(data.DSP, 8)
 		net.WriteFloat(data.Volume)
+		// The client may have no physics surface for the same emitter.
+		// Keep managed loops on a persistent proxy in every realm.
+		net.WriteBool(tracked)
 		net.Send(ply)
 	end
 
@@ -83,10 +98,12 @@ if SERVER then
 		// One-shot sounds and patches may not have a loop record. They can
 		// still be playing on a listener that has moved out of range.
 		for _, ply in ipairs(player.GetAll()) do
-			if IsValid(ply) and (!loop or loop.heard[ply]) then
+			if !loading[ply] and IsValid(ply) and (!loop or loop.heard[ply]) then
 				net.Start("inf_ent_stopsound")
 				net.WriteEntity(ent)
 				net.WriteString(name)
+				// A client in a full update may temporarily have no entity.
+				net.WriteUInt(ent:EntIndex(), 16)
 				net.Send(ply)
 			end
 		end
@@ -118,11 +135,11 @@ if SERVER then
 		end
 
 		for _, ply in ipairs(player.GetAll()) do
-			if CheckDistance(ply, ent, 1) then
+			if !loading[ply] and CheckDistance(ply, ent, 1) then
 				if loop and change and !loop.heard[ply] then
-					send_start(ply, loop.data)
+					send_start(ply, loop.data, true)
 				else
-					send_start(ply, data)
+					send_start(ply, data, loop != nil)
 				end
 				if loop then loop.heard[ply] = true end
 			end
@@ -155,8 +172,8 @@ if SERVER then
 			else
 				for _, loop in pairs(sounds) do
 					for _, ply in ipairs(players) do
-						if !loop.heard[ply] and CheckDistance(ply, ent, 1) then
-							send_start(ply, loop.data)
+						if !loading[ply] and !loop.heard[ply] and CheckDistance(ply, ent, 1) then
+							send_start(ply, loop.data, true)
 							loop.heard[ply] = true
 						end
 					end
@@ -166,6 +183,7 @@ if SERVER then
 	end)
 
 	hook.Add("PlayerDisconnected", "infmap_sound_disconnect", function(ply)
+		loading[ply] = nil
 		for _, sounds in pairs(loops) do
 			for _, loop in pairs(sounds) do loop.heard[ply] = nil end
 		end
@@ -206,8 +224,39 @@ else
 
 	local inf_sounds = {}
 	local inf_csounds = {}
+	local restoring = {}
+
+	hook.Add("InitPostEntity", "infmap_sound_join", function()
+		hook.Add("Think", "infmap_sound_ready", function()
+			if !IsValid(LocalPlayer()) or !LocalPlayer().CHUNK_OFFSET then return end
+			hook.Remove("Think", "infmap_sound_ready")
+			net.Start("inf_ent_soundready")
+			net.SendToServer()
+		end)
+	end)
+
+	// Source drops and recreates networked entities during a full update.
+	// Keep the client-only audio proxy alive during the gap, then rebind it
+	// without emitting a second start. Never retain a missing source forever.
+	local function discard_pending(index)
+		local old = restoring[index]
+		if old and IsValid(old.proxy) then old.proxy:Remove() end
+		restoring[index] = nil
+	end
+	local function restore_source(ent)
+		local index = ent:EntIndex()
+		local old = restoring[index]
+		if !old then return end
+		if ent:GetClass() != old.class or ent:GetModel() != old.model then
+			discard_pending(index)
+			return
+		end
+		inf_sounds[ent], inf_csounds[ent] = old.sounds, old.proxy
+		restoring[index] = nil
+	end
 
 	local function sound_object(ent)
+		restore_source(ent)
 		local proxy = inf_csounds[ent]
 		if IsValid(proxy) then return proxy end
 		proxy = ents.CreateClientProp()
@@ -219,9 +268,19 @@ else
 		return proxy
 	end
 
-	local function remove_source(ent)
+	local function remove_source(ent, full_update)
 		local proxy = inf_csounds[ent]
+		local sounds = inf_sounds[ent]
 		inf_sounds[ent], inf_csounds[ent] = nil, nil
+		if full_update and (sounds or IsValid(proxy)) and ent:EntIndex() > 0 then
+			local index = ent:EntIndex()
+			discard_pending(index)
+			restoring[index] = {
+				class = ent:GetClass(), model = ent:GetModel(),
+				proxy = proxy, sounds = sounds, until_time = RealTime() + 2
+			}
+			return
+		end
 		if IsValid(proxy) then proxy:Remove() end
 	end
 	hook.Add("EntityRemoved", "infmap_sound_remove", remove_source)
@@ -259,10 +318,11 @@ else
 		data.Flags = net.ReadUInt(16)
 		data.DSP = net.ReadUInt(8)
 		data.Volume = net.ReadFloat()
+		local tracked = net.ReadBool()
 
 		if !IsValid(data.Entity) and valid_sounds[data.OriginalSoundName] then data.Entity = LocalPlayer() end
 		if IsValid(data.Entity) then
-			if IsLoop(data) and !IsValidLoop(data) and data.Entity:GetParent() ~= LocalPlayer() then //check if sound is awkward looping sound
+			if !tracked and IsLoop(data) and !IsValidLoop(data) and data.Entity:GetParent() ~= LocalPlayer() then
 				inf_sounds[data.Entity] = inf_sounds[data.Entity] or {}
 				inf_sounds[data.Entity][data.OriginalSoundName] = true
 				data.Entity:EmitSound(data.OriginalSoundName,data.SoundLevel,data.Pitch,data.Volume,data.Channel,data.Flags,data.DSP) //play sound directly on entity
@@ -281,6 +341,16 @@ else
 		local data = {}
 		data.Entity = net.ReadEntity()
 		data.OriginalSoundName = net.ReadString()
+		local index = net.ReadUInt(16)
+		if !IsValid(data.Entity) then
+			local old = restoring[index]
+			if old then
+				if old.sounds then old.sounds[data.OriginalSoundName] = nil end
+				if IsValid(old.proxy) then old.proxy:StopSound(data.OriginalSoundName) end
+			end
+			return
+		end
+		restore_source(data.Entity)
 		local sounds = inf_sounds[data.Entity]
 		if sounds then
 			sounds[data.OriginalSoundName] = nil
@@ -292,6 +362,14 @@ else
 
 	//sound manager to stop/start sounds depending on distance
 	hook.Add( "Think", "infmap_soundmanager", function()
+		for index, old in pairs(restoring) do
+			local ent = Entity(index)
+			if RealTime() >= old.until_time then
+				discard_pending(index)
+			elseif IsValid(ent) and ent.CHUNK_OFFSET then
+				restore_source(ent)
+			end
+		end
 		for ent, sounds in pairs(inf_sounds) do
 			if !IsValid(ent) then
 				remove_source(ent)
