@@ -207,7 +207,7 @@ hook.Add("Think", "infmap_water_buoyancy", function()
 	local waterHeight = InfMap.water_height
 	for _, prop in ipairs(ents.FindByClass("prop_*")) do
 		local phys = prop:GetPhysicsObject()
-		if inWater(prop:GetPos()) and prop:IsOnFire() then prop:Extinguish() end
+		if prop:IsOnFire() and inWater(prop:GetPos()) then prop:Extinguish() end
 		if not IsValid(phys) or phys:IsAsleep() then continue end
 
 		local airboat = prop:GetClass() == "prop_vehicle_airboat"

@@ -202,12 +202,16 @@ hook.Add("EntityRemoved", "infinite_clone_cleanup", function(ent)
 	if active[ent] then InfMap.clear_chunk_clones(ent) end
 end)
 
-local function clone_radius(ent)
+local function needs_clones(ent)
 	if not ent.CHUNK_OFFSET or ent:IsMarkedForDeletion() or InfMap.filter_entities(ent) then return end
-	if not ent:IsSolid() or not ent:GetModel() or IsValid(ent:GetParent()) then return end
-	if ent:IsPlayer() and (ent:GetMoveType() == MOVETYPE_NOCLIP or not ent:Alive()) then return end
+	if not ent:IsSolid() or not ent:GetModel() then return end
+
+	-- Only check parent and player state for bodies that could reach a seam.
 	local radius = ent:BoundingRadius()
-	if radius >= 10 then return radius end
+	if not (radius >= 10) or InfMap.in_chunk(ent:InfMap_GetPos(), InfMap.chunk_size - radius) then return end
+	if IsValid(ent:GetParent()) then return end
+	if ent:IsPlayer() and (ent:GetMoveType() == MOVETYPE_NOCLIP or not ent:Alive()) then return end
+	return true
 end
 
 local function spawn_clone(ent, offset)
@@ -260,16 +264,16 @@ local function sync_neighbors(ent)
 	return clones
 end
 
-local function update_clones(ent)
+local function update_clones(ent, priority)
 	if checked[ent] then return end
-	checked[ent] = true
+	-- The snapshot lists each entity once. Only earlier passes can overlap it.
+	if priority then checked[ent] = true end
 	if not IsValid(ent) then
 		active[ent] = nil
 		return
 	end
 
-	local radius = clone_radius(ent)
-	if not radius or InfMap.in_chunk(ent:InfMap_GetPos(), InfMap.chunk_size - radius) then
+	if not needs_clones(ent) then
 		if ent.CHUNK_CLONES then InfMap.clear_chunk_clones(ent) end
 		return
 	end
@@ -301,10 +305,10 @@ end
 hook.Add("Think", "infinite_ccc", function()
 	table.Empty(checked)
 	for ent in pairs(active) do
-		update_clones(ent)
+		update_clones(ent, true)
 	end
 	for _, ent in ipairs(movers) do
-		update_clones(ent)
+		update_clones(ent, true)
 	end
 	scan_background()
 end)

@@ -1523,5 +1523,76 @@ check("Cloud opacity rounds down, merges equal spans and flushes the last pixel"
     return table.concat(spans, " ") == string.rep(expected, 10, " ")
 end)
 
+check("Remote projections track changes and isolate saved bounds from callers",function()
+    local e=realm(false)
+    e.Angle=function() return 0 end
+    e.CreateClientConVar=function() return {GetBool=no} end
+    e.render={}
+    loadModule(e,"infmap/cl_inf_chunks")
+    local prop=e.entity(vec(-9400),vec(1))
+    local eye=vec(7000)
+    local angle, calls=0,0
+    prop.GetAngles=function() return angle end
+    prop.RenderOverride=noop
+    prop.RENDER_BOUNDS={vec(-10),vec(10)}
+    prop.GetRotatedAABB=function(_,a,b) return a*2,b*2 end
+    e.InfMap.all_ents={prop}
+    local render=e.events.RenderScene["!infinite_update_visbounds"]
+    local function frame()
+        local direction=e.InfMap.unlocalize_vector(prop.pos,prop.CHUNK_OFFSET-e.ply.CHUNK_OFFSET)-eye
+        local scale=math.min(1,3192/math.max(direction:Length(),1))
+        local center=eye+direction*scale
+        local extent=angle==0 and 1 or 2
+        local lo=center+prop.RENDER_BOUNDS[1]*extent*scale
+        local hi=center+prop.RENDER_BOUNDS[2]*extent*scale
+        local before=calls
+        function prop:SetRenderBoundsWS(a,b)
+            assert(a==lo and b==hi)
+            calls=calls+1
+            -- A render override may change either argument in place.
+            a[1],b[2]=0,10
+        end
+        render(eye)
+        assert(calls==before+1)
+    end
+    for i=1,5 do frame() end
+    prop.RENDER_BOUNDS[1][2]=-15
+    frame()
+    prop.RENDER_BOUNDS[2][3]=23
+    frame()
+    eye[1]=6800
+    frame() frame() frame()
+    prop.pos[2]=800
+    frame() frame() frame()
+    angle=1
+    frame()
+    angle=0
+    prop.CHUNK_OFFSET[1]=2
+    frame()
+    e.ply.CHUNK_OFFSET[1]=1
+    frame()
+    return true
+end)
+
+check("Underwater fire is extinguished even on sleeping props",function()
+    local e=realm(true)
+    loadModule(e,"infmap/gm_infmap/sh_terrain_water")
+    local prop=e.entity()
+    local extinguished=0
+    prop.GetPhysicsObject=function() return {IsAsleep=yes} end
+    prop.Extinguish=function() extinguished=extinguished+1 end
+    e.ents.FindByClass=function() return {prop} end
+    local tick=e.events.Think.infmap_water_buoyancy
+    for _,burning in ipairs({false,true}) do
+        prop.IsOnFire=burning and yes or no
+        for _,height in ipairs({-4999,-5000,-5001}) do
+            prop.pos[3]=height
+            tick()
+            assert(extinguished==((burning and height < -5000) and 1 or 0))
+        end
+    end
+    return true
+end)
+
 print(("%d checks, %d passed, %d failed, %d test errors"):format(n,n-failed-errors,failed,errors))
 os.exit(errors>0 and 2 or failed>0 and 1 or 0)

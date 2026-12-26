@@ -19,7 +19,8 @@ local function queue_bounds(ent)
 end
 
 local function has_visible_override(ent)
-	return ent.RenderOverride and ent.RenderOverride ~= skip_draw
+	local override = ent.RenderOverride
+	return override and override ~= skip_draw
 end
 
 local function rebuild_bounds_queue()
@@ -38,44 +39,99 @@ local function rebuild_bounds_queue()
 end
 timer.Create("infinite_chunkmove_update", 0.5, 0, rebuild_bounds_queue)
 
-local function rotated_bounds(ent)
-	local mins, maxs = ent.RENDER_BOUNDS[1], ent.RENDER_BOUNDS[2]
-	-- GetRotatedAABB can return two zero vectors for an unrotated entity.
-	if ent:GetAngles() == Angle() then return mins, maxs end
-	return ent:GetRotatedAABB(mins, maxs)
+local zero_angle = Angle and Angle()
+local projections = setmetatable({}, {__mode = "k"})
+local last_eye, last_distance, view_id = nil, nil, 0
+
+local function snapshot(previous, value)
+	if not previous or not previous.Set then return Vector(value) end
+	previous:Set(value)
+	return previous
+end
+
+-- Keep storage across view changes, but only reuse results for the same view.
+local function stationary_view(eye_pos, max_distance)
+	if last_eye ~= eye_pos or last_distance ~= max_distance then
+		last_eye, last_distance = snapshot(last_eye, eye_pos), max_distance
+		view_id = view_id + 1
+		return
+	end
+	return view_id
+end
+
+-- A moving prop only needs its position snapshot until it stops.
+local function stationary_projection(ent, position)
+	local entry = projections[ent]
+	if not entry then
+		projections[ent] = {position = Vector(position)}
+	elseif entry.position ~= position then
+		entry.position = snapshot(entry.position, position)
+		entry.view = nil
+	else
+		return entry
+	end
 end
 
 -- Source culls boxes outside its map. Project each remote box toward the
 -- camera, preserving its angular size while keeping it inside the map.
-local function update_bounds(ent, eye_pos, viewer_chunk, max_distance)
-	if not IsValid(ent) or not has_visible_override(ent) or not ent.CHUNK_OFFSET then return end
-	local relative_chunk = ent.CHUNK_OFFSET - viewer_chunk
+local function update_bounds(ent, eye_pos, viewer_chunk, max_distance, view)
+	if not IsValid(ent) or not has_visible_override(ent) then return end
+	local chunk = ent.CHUNK_OFFSET
+	if not chunk then return end
+	local relative_chunk = chunk - viewer_chunk
 	if relative_chunk == vector_origin then return end
 	local distance_sqr = relative_chunk:LengthSqr()
 	if distance_sqr > max_draw_distance_sqr then return end
 
-	local direction = InfMap.unlocalize_vector(ent:InfMap_GetPos(), relative_chunk) - eye_pos
-	local scale = math.min(1, max_distance / math.max(direction:Length(), 1))
-	local center = eye_pos + direction * scale
-	if not ent.RENDER_BOUNDS then
+	local position = InfMap.unlocalize_vector(ent:InfMap_GetPos(), relative_chunk)
+	local bounds = ent.RENDER_BOUNDS
+	if not bounds then
 		local mins, maxs = ent:GetRenderBounds()
-		ent.RENDER_BOUNDS = {mins, maxs}
+		bounds = {mins, maxs}
+		ent.RENDER_BOUNDS = bounds
 	end
 
-	if distance_sqr > point_bounds_distance_sqr then
-		ent:SetRenderBoundsWS(center, center)
-	else
-		local mins, maxs = rotated_bounds(ent)
-		ent:SetRenderBoundsWS(center + mins * scale, center + maxs * scale)
+	local point = distance_sqr > point_bounds_distance_sqr
+	local mins, maxs = bounds[1], bounds[2]
+	local entry
+	if not point then
+		if ent:GetAngles() ~= zero_angle then
+			-- GetRotatedAABB can return zero vectors for an unrotated entity.
+			mins, maxs = ent:GetRotatedAABB(mins, maxs)
+		elseif view then
+			entry = stationary_projection(ent, position)
+			if entry and entry.view == view and entry.mins == mins and entry.maxs == maxs then
+				-- Addons may retain or mutate the arguments of SetRenderBoundsWS.
+				ent:SetRenderBoundsWS(Vector(entry.lo), Vector(entry.hi))
+				return
+			end
+		end
 	end
+
+	local direction = position - eye_pos
+	local scale = math.min(1, max_distance / math.max(direction:Length(), 1))
+	local center = eye_pos + direction * scale
+	if point then
+		ent:SetRenderBoundsWS(center, center)
+		return
+	end
+
+	local lo, hi = center + mins * scale, center + maxs * scale
+	if entry then
+		entry.view = view
+		entry.mins, entry.maxs = snapshot(entry.mins, mins), snapshot(entry.maxs, maxs)
+		entry.lo, entry.hi = snapshot(entry.lo, lo), snapshot(entry.hi, hi)
+	end
+	ent:SetRenderBoundsWS(lo, hi)
 end
 
 hook.Add("RenderScene", "!infinite_update_visbounds", function(eye_pos, eye_angles)
 	local max_distance = (InfMap.source_bounds[1] - InfMap.chunk_size) * 0.5
 	local viewer_chunk = LocalPlayer().CHUNK_OFFSET
 	if not viewer_chunk then return end
+	local view = stationary_view(eye_pos, max_distance)
 	for _, ent in ipairs(InfMap.all_ents) do
-		update_bounds(ent, eye_pos, viewer_chunk, max_distance)
+		update_bounds(ent, eye_pos, viewer_chunk, max_distance, view)
 	end
 end)
 
@@ -160,6 +216,13 @@ end
 
 local function model_override(offset, is_player, has_override)
 	local start_3d, end_3d, eye_pos = cam.Start3D, cam.End3D, EyePos
+	if not is_player and not has_override then
+		return function(self)
+			start_3d(eye_pos() - offset)
+			self:DrawModel()
+			end_3d()
+		end
+	end
 	return function(self)
 		if is_player then drawn[self] = true end
 		start_3d(eye_pos() - offset)
