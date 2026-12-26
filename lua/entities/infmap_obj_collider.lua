@@ -1,98 +1,82 @@
 AddCSLuaFile()
 
 ENT.Type = "anim"
---ENT.Base = "base_gmodentity"
+ENT.Category = "Other"
+ENT.PrintName = "OBJ collider"
+ENT.Spawnable = false
 
-ENT.Category		= "Other"
-ENT.PrintName		= "Obj_c"
-ENT.Author			= "Mee"
-ENT.Purpose			= ""
-ENT.Instructions	= ""
-ENT.Spawnable		= false
+if not InfMap then return end
 
-if !InfMap then return end
+function ENT:SetupDataTables()
+	InfMap.setup_chunk_vars(self)
+	self:NetworkVar("Int", 0, "BatchID")
+end
 
 function ENT:Initialize()
-    self:SetSolid(SOLID_VPHYSICS)
-    self:SetMoveType(MOVETYPE_NONE)
-    self:EnableCustomCollisions(true)
-    self:DrawShadow(false)
-    self:SetNoDraw(true)
-    self:AddSolidFlags(FSOLID_FORCE_WORLD_ALIGNED)
-    self:AddFlags(FL_STATICPROP)
-    self:UpdateCollision()
+	self:SetSolid(SOLID_VPHYSICS)
+	self:SetMoveType(MOVETYPE_NONE)
+	self:EnableCustomCollisions(true)
+	self:DrawShadow(false)
+	-- SetNoDraw on the server would also prevent replication.
+	self:SetRenderMode(RENDERMODE_NONE)
+	self:AddSolidFlags(FSOLID_FORCE_WORLD_ALIGNED)
+	self:AddFlags(FL_STATICPROP)
+	if CLIENT then self:RefreshBatch() end
 end
 
 function ENT:UpdateCollision(verts)
-    verts = verts or self.RENDER_MESH
-    if !verts then return end
-    self:PhysicsDestroy()
-    self:PhysicsFromMesh(verts)
-
-    local phys = self:GetPhysicsObject()
-    phys:EnableMotion(false)
-    phys:SetMass(50000)
-    phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
-    phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
-    self.RENDER_MESH = nil
+	if not verts or #verts < 3 then return false end
+	self:PhysicsDestroy()
+	if not self:PhysicsFromMesh(verts) then return false end
+	local phys = self:GetPhysicsObject()
+	if not IsValid(phys) then return false end
+	phys:EnableMotion(false)
+	phys:SetMass(50000)
+	phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
+	phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
+	return true
 end
 
-InfMap.all_ents = InfMap.all_ents or {}
+if SERVER then return end
 
-function ENT:TryOptimizeCollision()
-    if SERVER then
-        local co = InfMap.ezcoord(self.CHUNK_OFFSET)
-        if !InfMap.all_ents[co] then return end
-        self:SetNotSolid(table.Count(InfMap.all_ents[co]) < 1)
-    else
-        self:SetNotSolid(LocalPlayer().CHUNK_OFFSET != self.CHUNK_OFFSET)
-    end
+function ENT:Draw() end
+
+-- A late join can receive any of the chunk, batch number and local geometry first.
+function ENT:RefreshBatch()
+	local chunk = self.CHUNK_OFFSET
+	local batches = chunk and InfMap.parsed_collision_data[InfMap.ezcoord(chunk)]
+	local verts = batches and batches[self:GetBatchID()]
+	if self.LoadedBatch ~= verts then
+		self.LoadedBatch = verts
+		self.BatchReady = false
+		self.BatchAttempts = 0
+		if not verts then self:PhysicsDestroy() end
+	end
+	if verts and not self.BatchReady and self.BatchAttempts < 2 then
+		self.BatchAttempts = self.BatchAttempts + 1
+		self.BatchReady = self:UpdateCollision(verts)
+		if not self.BatchReady and self.BatchAttempts == 2 then
+			ErrorNoHalt("[InfMap] Failed client OBJ batch " .. self:GetBatchID() .. " in " .. InfMap.ezcoord(chunk) .. "\n")
+		end
+	end
+	local player = LocalPlayer()
+	local disabled = not self.BatchReady or not IsValid(player) or player.CHUNK_OFFSET ~= chunk
+	if self.BatchDisabled ~= disabled then
+		self:SetNotSolid(disabled)
+		self.BatchDisabled = disabled
+	end
 end
 
-if CLIENT then
-    function ENT:Think()
-        self:TryOptimizeCollision()
-        self:SetNextClientThink(CurTime() + 1)
-        return true
-    end
+function ENT:Think()
+	self:RefreshBatch()
+	self:SetNextClientThink(CurTime() + (self.BatchReady and 1 or 0.2))
+	return true
 end
 
-// physics solver optimization
-hook.Add("PropUpdateChunk", "infmap_obj_optimizecollision", function(ent, chunk, oldchunk)
-    if SERVER then
-        if InfMap.filter_entities(ent) then return end
-
-        local chunk_str = InfMap.ezcoord(chunk)
-        
-        InfMap.all_ents[chunk_str] = InfMap.all_ents[chunk_str] or {}
-        InfMap.all_ents[chunk_str][ent] = true
-        if oldchunk then
-            local oldchunk_str = InfMap.ezcoord(oldchunk)
-            if InfMap.all_ents[oldchunk_str] then
-                InfMap.all_ents[oldchunk_str][ent] = nil
-            end
-        end
-
-        for k, v in ipairs(ents.FindByClass("infmap_obj_collider")) do
-            v:TryOptimizeCollision()
-        end
-    else
-        if ent != LocalPlayer() then return end
-        for k, v in ipairs(ents.FindByClass("infmap_obj_collider")) do
-            if !v.TryOptimizeCollision then continue end    // wtf?
-            v:TryOptimizeCollision()
-        end
-    end
-end)
-
-if CLIENT then return end
-
-hook.Add("EntityRemoved", "infmap_obj_optimizecollision", function(ent)
-    local co = ent.CHUNK_OFFSET
-    if !co then return end
-
-    local ez = InfMap.ezcoord(co)
-    if InfMap.all_ents[ez] then
-        InfMap.all_ents[ez][ent] = nil
-    end
+hook.Add("PropUpdateChunk", "infmap_obj_client", function(ent, chunk, old)
+	if ent == LocalPlayer() and old ~= chunk then
+		for _, collider in ipairs(ents.FindByClass("infmap_obj_collider")) do
+			if collider.RefreshBatch then collider:RefreshBatch() end
+		end
+	end
 end)
