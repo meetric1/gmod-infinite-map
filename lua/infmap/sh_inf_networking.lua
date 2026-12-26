@@ -1,12 +1,12 @@
-// Use an explicit request from physics callbacks. Changing either side of
-// ShouldCollide, including its offset, must wait until simulation has ended.
+-- Physics callbacks must defer offset changes until simulation has ended.
+-- Keep the latest request and schedule only one callback per entity.
 local deferred = {}
+
 function InfMap.defer_chunk_update(ent, chunk)
-	if deferred[ent] then
-		deferred[ent] = Vector(chunk)
-		return
-	end
+	local queued = deferred[ent]
 	deferred[ent] = Vector(chunk)
+	if queued then return end
+
 	timer.Simple(0, function()
 		local pending = deferred[ent]
 		deferred[ent] = nil
@@ -14,58 +14,61 @@ function InfMap.defer_chunk_update(ent, chunk)
 	end)
 end
 
-// VPhysics can keep an existing contact even after CollisionRulesChanged
-// vetoes the pair. Teleport each touching body in place to release the old
-// contact without moving the entity, its other bones or its constraints.
+-- VPhysics can retain a contact after CollisionRulesChanged vetoes the pair.
+-- Teleport only the touching body in place and restore any lost velocity.
+local function refresh_body(body)
+	if not body:IsValid() or not body:IsCollisionEnabled() then return end
+	if not next(body:GetFrictionSnapshot()) then return end
+
+	local velocity, spin = body:GetVelocity(), body:GetAngleVelocity()
+	body:InfMap_SetPos(body:InfMap_GetPos(), true)
+	if body:GetVelocity() ~= velocity then body:SetVelocity(velocity) end
+	if body:GetAngleVelocity() ~= spin then body:SetAngleVelocity(spin) end
+end
+
 local function refresh_contacts(ent)
-	if !ent:IsSolid() or ent:IsPlayer() or ent:IsNPC() or IsValid(ent:GetParent()) then return end
-	if !ent:GetPhysicsObject():IsValid() or ent:GetMoveType() != MOVETYPE_VPHYSICS then return end
+	if not ent:IsSolid() or ent:IsPlayer() or ent:IsNPC() or IsValid(ent:GetParent()) then return end
+	if not ent:GetPhysicsObject():IsValid() or ent:GetMoveType() ~= MOVETYPE_VPHYSICS then return end
 	for i = 0, ent:GetPhysicsObjectCount() - 1 do
-		local body = ent:GetPhysicsObjectNum(i)
-		if !body:IsValid() or !body:IsCollisionEnabled() or !next(body:GetFrictionSnapshot()) then continue end
-		local velocity, spin = body:GetVelocity(), body:GetAngleVelocity()
-		body:InfMap_SetPos(body:InfMap_GetPos(), true)
-		if body:GetVelocity() != velocity then body:SetVelocity(velocity) end
-		if body:GetAngleVelocity() != spin then body:SetAngleVelocity(spin) end
+		refresh_body(ent:GetPhysicsObjectNum(i))
 	end
 end
 
 function InfMap.set_chunk_collision(ent, chunk)
-	if !IsValid(ent) or !chunk then return false end
+	if not IsValid(ent) or not chunk then return false end
 	deferred[ent] = nil
 	local enabled = ent:GetCustomCollisionCheck()
-	local moved = ent.CHUNK_OFFSET and ent.CHUNK_OFFSET != chunk
-	if !ent.CHUNK_OFFSET or moved or !enabled then
+	local moved = ent.CHUNK_OFFSET and ent.CHUNK_OFFSET ~= chunk
+	if not ent.CHUNK_OFFSET or moved or not enabled then
 		ent.CHUNK_OFFSET = Vector(chunk)
-		if !enabled then ent:SetCustomCollisionCheck(true) end
+		if not enabled then ent:SetCustomCollisionCheck(true) end
 		ent:CollisionRulesChanged()
 		if SERVER and moved then refresh_contacts(ent) end
 	end
 	return true
 end
 
-// Our scripted colliders own their data tables. A separate readiness bit
-// distinguishes the origin from an offset that has not been received yet.
-local function read_chunk(ent)
+-- Read the scripted collider's data after network variable assignment.
+local function queue_chunk_read(ent)
 	if ent.InfMapChunkPending then return end
 	ent.InfMapChunkPending = true
 	timer.Simple(0, function()
-		if !IsValid(ent) then return end
+		if not IsValid(ent) then return end
 		ent.InfMapChunkPending = nil
-		if !ent:GetInfMapChunkReady() then return end
+		if not ent:GetInfMapChunkReady() then return end
 		local chunk = ent:GetInfMapChunk()
-		if ent.CHUNK_OFFSET != chunk then InfMap.prop_update_chunk(ent, chunk) end
+		if ent.CHUNK_OFFSET ~= chunk then InfMap.prop_update_chunk(ent, chunk) end
 	end)
 end
 
 function InfMap.setup_chunk_vars(ent)
+	-- The readiness bit distinguishes the origin from a missing offset.
 	ent:NetworkVar("Vector", 0, "InfMapChunk")
 	ent:NetworkVar("Bool", 0, "InfMapChunkReady")
 	if CLIENT then
-		// Notifications precede assignment and can be absent at spawn.
-		ent:NetworkVarNotify("InfMapChunk", read_chunk)
-		ent:NetworkVarNotify("InfMapChunkReady", read_chunk)
-		read_chunk(ent)
+		ent:NetworkVarNotify("InfMapChunk", queue_chunk_read)
+		ent:NetworkVarNotify("InfMapChunkReady", queue_chunk_read)
+		queue_chunk_read(ent) -- Notifications can be absent at spawn.
 	end
 end
 
@@ -82,48 +85,53 @@ if SERVER then
 	end
 
 	local function apply_chunk(ent, chunk)
-		local prev_chunk = ent.CHUNK_OFFSET
-		if !InfMap.set_chunk_collision(ent, chunk) then return false end
-		if prev_chunk != chunk and ent.CHUNK_CLONES then
+		local previous = ent.CHUNK_OFFSET
+		if not InfMap.set_chunk_collision(ent, chunk) then return false end
+		if previous ~= chunk and ent.CHUNK_CLONES then
 			InfMap.clear_chunk_clones(ent)
 		end
 
-		local ok, err = pcall(hook.Run, "PropUpdateChunk", ent, chunk, prev_chunk)
-		if !ok then ErrorNoHalt(err) end
-		return IsValid(ent) and !ent:IsMarkedForDeletion()
+		-- Callbacks and publication also run when the offset is unchanged.
+		local ok, err = pcall(hook.Run, "PropUpdateChunk", ent, chunk, previous)
+		if not ok then ErrorNoHalt(err) end
+		return IsValid(ent) and not ent:IsMarkedForDeletion()
+	end
+
+	local function update_driver(ent, chunk)
+		-- Some vehicles expose GetDriver before their engine object is ready.
+		if not ent.GetDriver then return end
+		local ok, driver = pcall(ent.GetDriver, ent)
+		if ok and IsValid(driver) and driver ~= ent then
+			InfMap.prop_update_chunk(driver, chunk)
+		end
+	end
+
+	local function update_weapons(ent, chunk)
+		for _, weapon in ipairs(ent:GetWeapons()) do
+			if IsValid(weapon) and apply_chunk(weapon, chunk) then
+				publish_chunk(weapon, chunk)
+			end
+		end
+	end
+
+	local function update_children(ent, chunk)
+		for _, child in ipairs(InfMap.get_all_parents(ent)) do
+			if child ~= ent then InfMap.prop_update_chunk(child, chunk) end
+		end
 	end
 
 	function InfMap.prop_update_chunk(ent, chunk)
-		if !IsValid(ent) or !apply_chunk(ent, chunk) then return end
-
-		// Some vehicles expose GetDriver before their engine object is ready.
-		if ent.GetDriver then
-			local ok, driver = pcall(ent.GetDriver, ent)
-			if ok and IsValid(driver) and driver != ent then
-				InfMap.prop_update_chunk(driver, chunk)
-			end
-		end
+		if not IsValid(ent) or not apply_chunk(ent, chunk) then return end
+		update_driver(ent, chunk)
 
 		if ent:IsEFlagSet(EFL_SERVER_ONLY) or ent:IsConstraint() then return end
 		publish_chunk(ent, chunk)
-
-		if ent:IsPlayer() or ent:IsNPC() then
-			for _, weapon in ipairs(ent:GetWeapons()) do
-				if IsValid(weapon) and apply_chunk(weapon, chunk) then
-					publish_chunk(weapon, chunk)
-				end
-			end
-		end
-
-		if !IsValid(ent:GetParent()) then
-			for _, child in ipairs(InfMap.get_all_parents(ent)) do
-				if child != ent then InfMap.prop_update_chunk(child, chunk) end
-			end
-		end
+		if ent:IsPlayer() or ent:IsNPC() then update_weapons(ent, chunk) end
+		if not IsValid(ent:GetParent()) then update_children(ent, chunk) end
 	end
 else
 	hook.Add("EntityNetworkedVarChanged", "infmap_networkchanged", function(ent, name, oldval, newval)
-		if name != "CHUNK_OFFSET" or !newval or ent.GetInfMapChunkReady then return end
+		if name ~= "CHUNK_OFFSET" or not newval or ent.GetInfMapChunkReady then return end
 		InfMap.prop_update_chunk(ent, newval)
 	end)
 
