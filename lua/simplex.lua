@@ -93,7 +93,7 @@ local function Dot3D(tbl, x, y, z)
 end
 
 local function Dot4D( tbl, x,y,z,w) 
-    return tbl[1]*x + tbl[2]*y + tbl[3]*z + tbl[3]*w;
+    return tbl[1]*x + tbl[2]*y + tbl[3]*z + tbl[4]*w;
 end
 
 local Prev2D = {}
@@ -346,13 +346,13 @@ function simplex.Noise4D(x,y,z,w)
     -- First, six pair-wise comparisons are performed between each possible pair
     -- of the four coordinates, and the results are used to add up binary bits
     -- for an localeger index.
-    local c1 = (x0 > y0) and 32 or 1;
-    local c2 = (x0 > z0) and 16 or 1;
-    local c3 = (y0 > z0) and 8 or 1;
-    local c4 = (x0 > w0) and 4 or 1;
-    local c5 = (y0 > w0) and 2 or 1;
-    local c6 = (z0 > w0) and 1 or 1;
-    local c = c1 + c2 + c3 + c4 + c5 + c6;
+    local c1 = (x0 > y0) and 32 or 0;
+    local c2 = (x0 > z0) and 16 or 0;
+    local c3 = (y0 > z0) and 8 or 0;
+    local c4 = (x0 > w0) and 4 or 0;
+    local c5 = (y0 > w0) and 2 or 0;
+    local c6 = (z0 > w0) and 1 or 0;
+    local c = 1 + c1 + c2 + c3 + c4 + c5 + c6; -- sim uses Lua's 1-based indexing.
     local i1, j1, k1, l1; -- The localeger offsets for the second simplex corner
     local i2, j2, k2, l2; -- The localeger offsets for the third simplex corner
     local i3, j3, k3, l3; -- The localeger offsets for the fourth simplex corner
@@ -502,7 +502,7 @@ function simplex.FractalSum(func, iter, ...)
         local s = power/i
         
         local scaled = {}
-        for elem in ipairs({...}) do
+        for _, elem in ipairs({...}) do
             table.insert(scaled, elem*s)
         end
         ret = ret + (i/power)*(func(unpack(scaled)))
@@ -517,7 +517,7 @@ function simplex.FractalSumAbs(func, iter, ...)
         local s = power/i
         
         local scaled = {}
-        for elem in ipairs({...}) do
+        for _, elem in ipairs({...}) do
             table.insert(scaled, elem*s)
         end
         ret = ret + (i/power)*(math.abs(func(unpack(scaled))))
@@ -532,7 +532,7 @@ function simplex.Turbulence(func, direction, iter, ...)
         local s = power/i
         
         local scaled = {}
-        for elem in ipairs({...}) do
+        for _, elem in ipairs({...}) do
             table.insert(scaled, elem*s)
         end
         ret = ret + (i/power)*(math.abs(func(unpack(scaled))))
