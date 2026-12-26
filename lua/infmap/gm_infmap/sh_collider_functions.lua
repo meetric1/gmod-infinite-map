@@ -86,7 +86,7 @@ InfMap.planet_data = {
 	},
 }
 
-local max = 2^28
+InfMap.terrain_amplitude = 75000
 local noise2d = InfMap.simplex.Noise2D
 function InfMap.height_function(x, y) 
 	if (x > -0.5 and x < 0.5) or (y > -0.5 and y < 0.5) then return -15 end
@@ -98,27 +98,44 @@ function InfMap.height_function(x, y)
 
 	// new generation
 	x = x - 3
-	local final = (noise2d(x / 25, y / 25 + 100000)) * 75000
+	local final = noise2d(x / 25, y / 25 + 100000) * InfMap.terrain_amplitude
 	final = final / math.max((noise2d(x / 100, y / 100) * 15) ^ 3, 1)
 
 	return final
 end
 
-function InfMap.planet_height_function(x, y)
-	return (noise2d(x / 15000, y / 15000) * 2000) / math.max(noise2d(x / 9000, y / 9000) * 10, 1)
-	//return noise2d(x / 10000, y / 10000) * 1000
+function InfMap.planet_height_function(x, y, radius)
+	-- Keep the central grid point inside even the smallest planet.
+	local amplitude = radius and math.min(radius * 0.5, 2000) or 2000
+	return noise2d(x / 15000, y / 15000) * amplitude / math.max(noise2d(x / 9000, y / 9000) * 10, 1)
 end
 
-// returns local position of planet inside megachunk
+-- Latch the setting for the whole map so a console change cannot move existing planets.
+local legacyPlanets = false
+if SERVER then
+	local legacy = CreateConVar("infmap_legacy_planets", "0", FCVAR_ARCHIVE,
+		"Use the original planet positions, radii and types on the next map load.", 0, 1)
+	legacyPlanets = legacy:GetBool()
+	SetGlobalBool("infmap_legacy_planets", legacyPlanets)
+end
+
 function InfMap.planet_info(x, y)
+	local legacy = legacyPlanets or (CLIENT and GetGlobalBool("infmap_legacy_planets", false))
+	local seed = x .. (legacy and "" or ",") .. y
 	local spacing = InfMap.planet_spacing / 2 - 1
-	local random_x = math.floor(util.SharedRandom("X" .. x .. y, -spacing, spacing))
-	local random_y = math.floor(util.SharedRandom("Y" .. x .. y, -spacing, spacing))
-	local random_z = math.floor(util.SharedRandom("Z" .. x .. y, 0, 100))
+	local random_x = math.floor(util.SharedRandom("X" .. seed, -spacing, spacing))
+	local random_y = math.floor(util.SharedRandom("Y" .. seed, -spacing, spacing))
+	local random_z = math.floor(util.SharedRandom("Z" .. seed, 0, 100))
 	
 	local planet_pos = Vector(x * InfMap.planet_spacing + random_x, y * InfMap.planet_spacing + random_y, random_z + 200)
-	local planet_radius = math.floor(util.SharedRandom("Radius" .. x .. y, InfMap.chunk_size / 10, InfMap.chunk_size))
-	local planet_type = math.Round(util.SharedRandom("Type" .. x .. y, 1, #InfMap.planet_data-1))
+	local planet_radius = math.floor(util.SharedRandom("Radius" .. seed, InfMap.chunk_size / 10, InfMap.chunk_size))
+	local count = #InfMap.planet_data
+	local planet_type
+	if legacy then
+		planet_type = math.Round(util.SharedRandom("Type" .. seed, 1, count - 1))
+	else
+		planet_type = math.min(count, 1 + math.floor(util.SharedRandom("Type" .. seed, 0, count)))
+	end
 
 	return planet_pos, planet_radius, planet_type
 end

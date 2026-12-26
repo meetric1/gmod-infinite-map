@@ -12,6 +12,10 @@ ENT.Spawnable		= false
 
 if !InfMap then return end
 
+function ENT:SetupDataTables()
+    InfMap.setup_chunk_vars(self)
+end
+
 local bounds = InfMap.source_bounds[1]
 function ENT:BuildCollision(heightFunction)
     local chunk_offset = self.CHUNK_OFFSET
@@ -27,7 +31,6 @@ function ENT:BuildCollision(heightFunction)
             local chunk_resolution = InfMap.chunk_resolution
             for i_y = 0, chunk_resolution - 1 do
                 for i_x = 0, chunk_resolution - 1 do
-                    local size = InfMap.chunk_size
                     local i_x1 = (i_x    ) / chunk_resolution
                     local i_y1 = (i_y    ) / chunk_resolution
                     local i_x2 = (i_x + 1) / chunk_resolution
@@ -60,19 +63,27 @@ function ENT:BuildCollision(heightFunction)
     final_mesh = InfMap.split_convex(final_mesh, Vector(0, 0, bounds), Vector(0, 0, -1))
     final_mesh = InfMap.split_convex(final_mesh, Vector(0, 0, -bounds), Vector(0, 0, 1))
 
+    self.InfMapEmptyTerrain = #final_mesh == 0
+    if self.InfMapEmptyTerrain then return false end
     self:PhysicsDestroy()
-	self:PhysicsFromMesh(final_mesh)
+    return self:PhysicsFromMesh(final_mesh)
 end
 
 
-/****************** SERVER *********************/
-
 function ENT:Initialize()
-    if CLIENT and !self.CHUNK_OFFSET then 
-        return 
+    self.InfMapBuildFailed = true
+    if not self.CHUNK_OFFSET then return end
+    self.InfMapAttempts = (self.InfMapAttempts or 0) + 1
+    local built = self:BuildCollision(InfMap.height_function)
+    local phys = self:GetPhysicsObject()
+    if not built or not IsValid(phys) then
+        if CLIENT and self.InfMapAttempts == 3 then
+            ErrorNoHalt("[InfMap] Terrain physics failed at " .. InfMap.ezcoord(self.CHUNK_OFFSET) .. " after three attempts.\n")
+        end
+        return
     end
-
-    self:BuildCollision(InfMap.height_function)
+    self.InfMapBuildFailed = false
+    self.InfMapAttempts = 0
     self:SetSolid(SOLID_VPHYSICS)
     self:SetMoveType(MOVETYPE_NONE)
     self:EnableCustomCollisions(true)
@@ -80,23 +91,15 @@ function ENT:Initialize()
     self:SetRenderMode(RENDERMODE_NONE) // dont render, but do network
     self:AddSolidFlags(FSOLID_FORCE_WORLD_ALIGNED)
     self:AddFlags(FL_STATICPROP)
-    //self:AddFlags(FL_DONTTOUCH)
-    local phys = self:GetPhysicsObject()
-    if IsValid(phys) then
-        phys:EnableMotion(false)
-        phys:SetMass(50000)  // max weight should help a bit with the physics solver
-        phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
-        phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
-    elseif SERVER then
-        SafeRemoveEntity(self)  // physics object doesnt exist (no points)
-    end
+    phys:EnableMotion(false)
+    phys:SetMass(50000)
+    phys:AddGameFlag(FVPHYSICS_CONSTRAINT_STATIC)
+    phys:AddGameFlag(FVPHYSICS_NO_SELF_COLLISIONS)
 end
 
 if SERVER then return end
 
 function ENT:Think()
-    if !IsValid(self:GetPhysicsObject()) and self.CHUNK_OFFSET then
-        print("Rebuilding Collisions for chunk ", self.CHUNK_OFFSET)
-        self:Initialize()
-    end
+    if not self.CHUNK_OFFSET or (self.InfMapAttempts or 0) >= 3 then return end
+    if self.InfMapBuildFailed ~= false or not IsValid(self:GetPhysicsObject()) then self:Initialize() end
 end

@@ -2,10 +2,11 @@
 local atmosphere = Material("infmap/atmosphere")
 hook.Add("PostDrawOpaqueRenderables", "infmap_planet_render", function()
 	local render = render
-	local client_offset = LocalPlayer().CHUNK_OFFSET
+	local ply = LocalPlayer()
+	local client_offset = IsValid(ply) and ply.CHUNK_OFFSET
 	if !client_offset then return end
 
-	local color = InfMap.unlocalize_vector(EyePos(), LocalPlayer().CHUNK_OFFSET)[3] / 20000 / 175
+	local color = math.min(InfMap.unlocalize_vector(EyePos(), client_offset)[3] / 20000 / 175, 1)
 	if color < 0.1 then return end
 
 	// reset lighting so planets dont do weird flashing shit
@@ -68,8 +69,10 @@ end)
 local render = render
 local sky = Material("infmap/sky")
 hook.Add("PostDraw2DSkyBox", "infmap_space_skybox", function()	//draw bigass plane
+	local ply = LocalPlayer()
+	if not IsValid(ply) or not ply.CHUNK_OFFSET then return end
 	local eyepos = EyePos()
-	local color = InfMap.unlocalize_vector(eyepos, LocalPlayer().CHUNK_OFFSET)[3] / (20000 * 175)
+	local color = math.Clamp(InfMap.unlocalize_vector(eyepos, ply.CHUNK_OFFSET)[3] / (20000 * 175), 0, 1)
 
 	// set transparency
 	render.OverrideDepthEnable(true, false)

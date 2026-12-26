@@ -10,31 +10,23 @@ local empty_function = function() end
 // needs to be updated every tick since the offset is not local to the prop
 // which entities should be checked per frame
 InfMap.all_ents = {}
-local function update_ents(all)
-	InfMap.all_ents = ents.GetAll()
-	if all then return end
-
-	local lpco = LocalPlayer().CHUNK_OFFSET
-	for i = #InfMap.all_ents, 1, -1 do	// iterate downward
-		// if invalid is true, then the entity should be removed from the table calculated per frame
-		local ent = InfMap.all_ents[i]
-		local invalid = !ent.CHUNK_OFFSET or !lpco
-		invalid = invalid or InfMap.filter_entities(ent)
-		invalid = invalid or (!ent.RenderOverride or ent.RenderOverride == empty_function)
-		invalid = invalid or ent:GetNoDraw()
-		invalid = invalid or (ent.CHUNK_OFFSET - lpco):LengthSqr() > too_far
-		--invalid = invalid or (ent:GetPos() - EyePos()):Dot(EyeAngles():Forward()) < 0	// behind player
-		
-		if invalid then
-			table.remove(InfMap.all_ents, i)	// remove invalid entity
-		end
-	end
+local listed = {}
+local function queue_bounds(ent)
+	if listed[ent] then return end
+	listed[ent] = true
+	InfMap.all_ents[#InfMap.all_ents + 1] = ent
 end
 
-local update_all = false
 timer.Create("infinite_chunkmove_update", 0.5, 0, function()
-	update_ents(true)
-	update_all = true
+	InfMap.all_ents, listed = {}, {}
+	local lpco = LocalPlayer().CHUNK_OFFSET
+	if !lpco then return end
+	for _, ent in ipairs(ents.GetAll()) do
+		if !ent.CHUNK_OFFSET or ent.CHUNK_OFFSET == lpco then continue end
+		if !ent.RenderOverride or ent.RenderOverride == empty_function then continue end
+		if ent:GetNoDraw() or InfMap.filter_entities(ent) then continue end
+		if (ent.CHUNK_OFFSET - lpco):LengthSqr() <= too_far then queue_bounds(ent) end
+	end
 end)
 
 
@@ -45,7 +37,7 @@ hook.Add("RenderScene", "!infinite_update_visbounds", function(eyePos, eyeAngles
 	if !lp_chunk_offset then return end
 	for _, ent in ipairs(InfMap.all_ents) do	// I feel bad for doing this
 		if !IsValid(ent) then continue end
-		if !ent.RenderOverride then continue end
+		if !ent.RenderOverride or ent.RenderOverride == empty_function then continue end
 		if !ent.CHUNK_OFFSET then continue end
 
 		// when bounding box is outside of world bounds the object isn't rendered
@@ -56,8 +48,7 @@ hook.Add("RenderScene", "!infinite_update_visbounds", function(eyePos, eyeAngles
 
 		local prop_dir = (InfMap.unlocalize_vector(ent:InfMap_GetPos(), world_chunk_offset) - eyePos)
 
-		//local shrunk = !far_lod and 0.02 or sub_size / prop_dir:Length()
-		local shrunk = sub_size / prop_dir:Length()	// how much you locally shrink render bounds [in reality should be chunksize / prop_dir:Length()]
+		local shrunk = math.min(1, sub_size / math.max(prop_dir:Length(), 1))
 		prop_dir = prop_dir * shrunk
 
 		// grab render bounds in case its been edited (prop resizer compatability)
@@ -84,10 +75,6 @@ hook.Add("RenderScene", "!infinite_update_visbounds", function(eyePos, eyeAngles
 		end
 	end
 
-	if update_all then 
-		update_ents()
-		update_all = false
-	end
 end)
 
 // debug cache
@@ -97,16 +84,26 @@ local black = Color(0, 0, 0, 0)
 local red = Color(255, 0, 0, 255)
 local blue = Color(0, 0, 255, 255)
 
-// players just.. dont want to render? force rendering..
-hook.Add("PostDrawOpaqueRenderables", "infinite_player_render", function()
+// A player in another chunk may be culled at their engine position. Only
+// supply a fallback draw when the engine skipped them in this render pass.
+local drawn = {}
+hook.Add("PreDrawOpaqueRenderables", "infinite_player_render", function()
+	table.Empty(drawn)
+end)
+hook.Add("PostPlayerDraw", "infinite_player_render", function(ply)
+	drawn[ply] = true
+end)
+hook.Add("PostDrawOpaqueRenderables", "infinite_player_render", function(depth, sky)
+	if depth or sky then return end
 	if !LocalPlayer().CHUNK_OFFSET then return end
 	local chunk_offset = LocalPlayer().CHUNK_OFFSET
-	for k, v in ipairs(player.GetAll()) do
-		if !v:Alive() then continue end
-		if v.CHUNK_OFFSET != chunk_offset then
-			v:RemoveEffects(EF_DIMLIGHT)	// force flashlight off if in another chunk
-		end
-		v:DrawModel()
+	for _, v in ipairs(player.GetAll()) do
+		if v == LocalPlayer() or !v:Alive() or v:GetNoDraw() then continue end
+		if !v.CHUNK_OFFSET or v.CHUNK_OFFSET == chunk_offset then continue end
+		v:RemoveEffects(EF_DIMLIGHT)
+		if drawn[v] or v.ValidRenderOverride == nil or !v.RenderOverride then continue end
+		if (v.CHUNK_OFFSET - chunk_offset):LengthSqr() > too_far then continue end
+		v:RenderOverride()
 	end
 
 	// debug lines
@@ -126,7 +123,7 @@ end)
 // detour rendering of entities in other chunks
 function InfMap.prop_update_chunk(ent, chunk)
 	local prev_chunk = ent.CHUNK_OFFSET
-	ent.CHUNK_OFFSET = chunk
+	if !InfMap.set_chunk_collision(ent, chunk) then return end
 
 	// addons may error when calling this
 	local err, str = pcall(function() hook.Run("PropUpdateChunk", ent, chunk, prev_chunk) end)
@@ -154,7 +151,7 @@ function InfMap.prop_update_chunk(ent, chunk)
 
 	// when first spawning in props will attempt to render offset before client has initialized
 	// after prop chunks have been networked to client we initalize them and therefore update all prop rendering
-	if !IsValid(LocalPlayer()) or InfMap.filter_entities(ent) then return end
+	if !IsValid(LocalPlayer()) or !LocalPlayer().CHUNK_OFFSET or InfMap.filter_entities(ent) then return end
 
 	// offset single prop relative to player, only the prop has moved
 	local chunk_offset = chunk - LocalPlayer().CHUNK_OFFSET
@@ -185,7 +182,7 @@ function InfMap.prop_update_chunk(ent, chunk)
 	//print("Detouring rendering of entity:", ent)
 
 	// put ent in table to update renderbounds
-	table.insert(InfMap.all_ents, ent)
+	queue_bounds(ent)
 
 	// physgun glow and beam can be seen from any chunk
 	// turn physgun off by setting its color to negative infinity if its not in our chunk
@@ -203,9 +200,13 @@ function InfMap.prop_update_chunk(ent, chunk)
 	// lod test
 	local len = chunk_offset:LengthSqr()
 	local is_player = ent:IsPlayer()
+	if len > too_far then
+		ent.RenderOverride = empty_function
+		return
+	end
 	if len > 100 and !is_player then	// make players have no lod so u can see your friends far away :)
 		// object is so small and so far away why even bother rendering it
-		if ent:BoundingRadius() < 10 or ent:IsWeapon() or len > too_far then // too small or too far, dont bother rendering
+		if ent:BoundingRadius() < 10 or ent:IsWeapon() then
 			ent.RenderOverride = empty_function
 			return 
 		end
@@ -227,19 +228,19 @@ function InfMap.prop_update_chunk(ent, chunk)
 			render_DrawBox(self:InfMap_GetPos() + visual_offset, self:GetAngles(), self:OBBMins(), self:OBBMaxs())
 		end
 	else
-		if len > too_far and is_player then ent.RenderOverride = empty_function end
-
 		local cam_Start3D = cam.Start3D
 		local cam_End3D = cam.End3D
 		local eyePos = EyePos
 		if !ent.ValidRenderOverride then
 			ent.RenderOverride = function(self)	// low lod
+				if is_player then drawn[self] = true end
 				cam_Start3D(eyePos() - visual_offset)
 				self:DrawModel()
 				cam_End3D()
 			end
 		else
 			ent.RenderOverride = function(self)	// low lod
+				if is_player then drawn[self] = true end
 				cam_Start3D(eyePos() - visual_offset)
 				self:OldRenderOverride()
 				cam_End3D()

@@ -51,8 +51,8 @@ end
 
 EntityMT.InfMap_NearestPoint = EntityMT.InfMap_NearestPoint or EntityMT.NearestPoint
 function EntityMT:NearestPoint(pos)
-	local chunk_pos, chunk_offset = InfMap.localize_vector(pos)
-	return InfMap.unlocalize_vector(self:InfMap_NearestPoint(chunk_pos), chunk_offset)
+	local offset = InfMap.unlocalize_vector(vector_origin, self.CHUNK_OFFSET)
+	return self:InfMap_NearestPoint(pos - offset) + offset
 end
 
 EntityMT.InfMap_GetAttachment = EntityMT.InfMap_GetAttachment or EntityMT.GetAttachment
@@ -66,6 +66,7 @@ end
 EntityMT.InfMap_GetBonePosition = EntityMT.InfMap_GetBonePosition or EntityMT.GetBonePosition
 function EntityMT:GetBonePosition(index)
 	local pos, ang = self:InfMap_GetBonePosition(index)
+	if !pos then return pos, ang end
 	pos = InfMap.unlocalize_vector(pos, self.CHUNK_OFFSET)
 	return pos, ang
 end
@@ -137,11 +138,6 @@ function PhysObjMT:WorldToLocal(pos)
 	return self:InfMap_WorldToLocal(pos - InfMap.unlocalize_vector(Vector(), self:GetEntity().CHUNK_OFFSET))
 end
 
-PhysObjMT.InfMap_ApplyForceOffset = PhysObjMT.InfMap_ApplyForceOffset or PhysObjMT.ApplyForceOffset
-function PhysObjMT:ApplyForceOffset(impulse, pos)
-	return self:InfMap_ApplyForceOffset(impulse, -InfMap.unlocalize_vector(-pos, self:GetEntity().CHUNK_OFFSET))
-end
-
 PhysObjMT.InfMap_GetVelocityAtPoint = PhysObjMT.InfMap_GetVelocityAtPoint or PhysObjMT.GetVelocityAtPoint
 function PhysObjMT:GetVelocityAtPoint(pos)
 	return self:InfMap_GetVelocityAtPoint(-InfMap.unlocalize_vector(-pos, self:GetEntity().CHUNK_OFFSET))
@@ -149,7 +145,8 @@ end
 
 PhysObjMT.InfMap_CalculateForceOffset = PhysObjMT.InfMap_CalculateForceOffset or PhysObjMT.CalculateForceOffset
 function PhysObjMT:CalculateForceOffset(impulse, pos)
-	return self:InfMap_CalculateForceOffset(impulse, InfMap.localize_vector(pos))
+	local offset = InfMap.unlocalize_vector(vector_origin, self:GetEntity().CHUNK_OFFSET)
+	return self:InfMap_CalculateForceOffset(impulse, pos - offset)
 end
 
 PhysObjMT.InfMap_SetMaterial = PhysObjMT.InfMap_SetMaterial or PhysObjMT.SetMaterial
@@ -243,78 +240,6 @@ function util.IsInWorld(pos)
 	return true
 end
 
-// faster lookup
-local istable = istable
-local IsEntity = IsEntity
-local function modify_trace_data(orig_data, trace_func, extra)
-	local data = {}
-	for k, v in pairs(orig_data) do
-		data[k] = v
-	end
-	// #1 localize start and end position of trace
-	local start_pos, start_offset = InfMap.localize_vector(data.start)
-
-	data.start = start_pos
-	data.endpos = data.endpos - InfMap.unlocalize_vector(Vector(), start_offset)
-	// #2 create filter and only hit entities in your chunk
-	local old_filter = data.filter
-	if !old_filter then 
-		data.filter = function(e) 
-			return e.CHUNK_OFFSET == start_offset
-		end
-	elseif IsEntity(old_filter) then // rip efficiency
-		data.filter = function(e)
-			return e.CHUNK_OFFSET == start_offset and e != old_filter
-		end 
-	elseif istable(old_filter) then	
-		data.filter = function(e)
-			for i = 1, #old_filter do 
-				if e == old_filter[i] then 
-					return false
-				end 
-			end
-			return e.CHUNK_OFFSET == start_offset
-		end
-	else // must be function
-		data.filter = function(e)
-			return old_filter(e) and e.CHUNK_OFFSET == start_offset
-		end
-	end
-
-	// #3, unlocalize hit positions to designated chunks
-	local hit_data = trace_func(data, extra)
-	hit_data.HitPos = InfMap.unlocalize_vector(hit_data.HitPos, start_offset)
-	hit_data.StartPos = InfMap.unlocalize_vector(hit_data.StartPos, start_offset)
-	local hit_ent = hit_data.Entity
-	if IsValid(hit_ent) then
-		if hit_ent:GetClass() == "infmap_clone" and hit_data.REFERENCE_DATA then
-			hit_data.Entity = hit_data.REFERENCE_DATA[1]
-		elseif InfMap.disable_pickup[hit_ent:GetClass()] then
-			hit_data.Entity = game.GetWorld()
-			hit_data.HitWorld = true
-			hit_data.NonHitWorld = false // what the fuck garry?
-			hit_data.HitPos = hit_data.HitPos + hit_data.HitNormal	// spawning props sometimes clip
-		end
-	end
-	return hit_data
-end
-
-// no need to detour GetEyeTrace or util.GetPlayerTrace as it uses the already detoured functions
-InfMap.TraceLine = InfMap.TraceLine or util.TraceLine
-function util.TraceLine(data)
-	return modify_trace_data(data, InfMap.TraceLine)
-end
-
-InfMap.TraceHull = InfMap.TraceHull or util.TraceHull
-function util.TraceHull(data)
-	return modify_trace_data(data, InfMap.TraceHull)
-end
-
-InfMap.TraceEntity = InfMap.TraceEntity or util.TraceEntity
-function util.TraceEntity(data, ent)
-	return modify_trace_data(data, InfMap.TraceEntity, ent)
-end
-
 // blast damage is internal to C++, convert to local space
 InfMap.BlastDamage = InfMap.BlastDamage or util.BlastDamage
 function util.BlastDamage(inflictor, attacker, damageOrigin, ...)
@@ -332,20 +257,6 @@ function ents.FindInBox(v1, v2)
 
 	for _, ent in ipairs(entlist) do
 		if ent:WorldSpaceCenter():WithinAABox(v1,v2) then table.insert(results,ent) end
-	end
-
-	return results
-end
-
-InfMap.FindInSphere = InfMap.FindInSphere or ents.FindInSphere
-function ents.FindInSphere(pos, radius)
-	local entlist = ents.GetAll()
-	local results = {}
-
-	local radSqr = radius * radius
-
-	for k, v in ipairs(entlist) do
-		if v:WorldSpaceCenter():DistToSqr(pos) <= radSqr then table.insert(results,v) end
 	end
 
 	return results
@@ -419,6 +330,22 @@ end
 hook.Add("PlayerCanPickupWeapon", "infmap_entdetour", can_pickup)
 hook.Add("PlayerCanPickupItem", "infmap_entdetour", can_pickup)
 hook.Add("GravGunPickupAllowed", "infmap_entdetour", can_pickup)
+
+// Keep traces geometrically exact. Give a newly spawned prop one unit of
+// clearance only when it touches the InfMap surface the player aimed at.
+hook.Add("PlayerSpawnedProp", "infmap_spawn_clearance", function(ply, model, prop)
+	if !IsValid(ply) or !IsValid(prop) then return end
+	local start = ply:GetShootPos()
+	local tr = util.TraceLine({
+		start = start,
+		endpos = start + ply:EyeAngles():Forward() * 2048,
+		filter = {ply, prop, ply:GetVehicle()}
+	})
+	if !tr or !tr.InfMapCollider then return end
+	if prop:NearestPoint(tr.HitPos):DistToSqr(tr.HitPos) <= 1 then
+		prop:SetPos(prop:GetPos() + tr.HitNormal)
+	end
+end)
 
 // localize the toolgun beam
 hook.Add("PreRegisterSWEP", "infmap_toolgundetour", function(SWEP, class)

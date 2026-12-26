@@ -10,6 +10,7 @@ hook.Add("GravGunOnDropped", "infinte_detour", drop)
 
 hook.Add("OnPlayerPhysicsPickup", "infinite_detour", pickup)
 hook.Add("OnPlayerPhysicsDrop", "infinte_detour", drop)
+hook.Add("PlayerDisconnected", "infinite_release", drop)
 
 // setting position kills all velocity for some reason
 local source_bounds = 2^14 - 64
@@ -61,7 +62,7 @@ local function update_entity(ent, pos, chunk)
 			InfMap.constrained_status(carry)	// initialize constrained data
 			local ent_pos = ent:InfMap_GetPos()
 
-			for _, constrained_ent in ipairs(carry.CONSTRAINED_DATA or {ent, carry}) do	// includes itself
+			for _, constrained_ent in ipairs(carry.CONSTRAINED_DATA) do
 				if !constrained_ent:IsValid() or InfMap.filter_entities(constrained_ent) then continue end
 				if constrained_ent != carry then
 					constrained_ent:ForcePlayerDrop()
@@ -85,19 +86,20 @@ end
 
 // which entities should be checked per frame
 local all_ents = {}
+local background
 timer.Create("infinite_chunkmove_update", 0.1, 0, function()
-	all_ents = ents.GetAll()
-	for i = #all_ents, 1, -1 do	// iterate downward
-		// if invalid is true, then the entity should be removed from the table calculated per frame
-		local ent = all_ents[i]
+	background = ents.GetAll()
+	local count = 0
+	for _, ent in ipairs(background) do
 		local invalid = !ent.CHUNK_OFFSET
 		invalid = invalid or InfMap.filter_entities(ent)
-		invalid = invalid or ent:GetVelocity() == Vector()
+		invalid = invalid or ent:GetVelocity() == vector_origin
 		invalid = invalid or IsValid(ent:GetParent())
 		invalid = invalid or ent:IsPlayer() and !ent:Alive()
 		
-		if invalid then
-			table.remove(all_ents, i)	// remove invalid entity
+		if !invalid then
+			count = count + 1
+			all_ents[count] = ent
 		end
 
 		// gravhull support
@@ -107,6 +109,9 @@ timer.Create("infinite_chunkmove_update", 0.1, 0, function()
 		else
 			InfMap.gravhull_ents[ent] = nil
 		end
+	end
+	for i = #all_ents, count + 1, -1 do
+		all_ents[i] = nil
 	end
 end)
 
@@ -126,38 +131,34 @@ end)
 
 // object wrapping, if in next chunk, put in next chunk and do localization math
 hook.Add("Think", "infinite_chunkmove", function()
+	local groups = {}
 	for _, main_ent in ipairs(all_ents) do
 		if !IsValid(main_ent) then continue end
 		if !main_ent.CHUNK_OFFSET then continue end
-		
-		if !InfMap.in_chunk(main_ent:InfMap_GetPos(), InfMap.chunk_size + 1) then // add 1 to avoid recourring teleport when prop is perfectly at chunk boundery
-			if !InfMap.constrained_status(main_ent) then continue end
-			if main_ent:IsPlayerHolding() then continue end	// physgun, gravgun, and use support
+		local main_ent_pos = main_ent:InfMap_GetPos()
+		if !InfMap.in_chunk(main_ent_pos) then
+			if !InfMap.constrained_status(main_ent, groups) or main_ent:IsPlayerHolding() then
+				InfMap.reset_constrained_data(main_ent)
+				continue
+			end
 
-			local pos, offset = InfMap.localize_vector(main_ent:InfMap_GetPos())
+			local pos, offset = InfMap.localize_vector(main_ent_pos)
 			local final_chunk_offset = main_ent.CHUNK_OFFSET + offset
-			local main_ent_pos = main_ent:InfMap_GetPos()
 
 			local constrained_vel = {}
 			local constrained_ang = {}
-			//grab ang+vel before teleport
-			local main_vel = main_ent:GetVelocity()
-			local main_ang = main_ent:GetAngles()
-
-			for v, constrained_ent in ipairs(main_ent.CONSTRAINED_DATA) do
+			// Snapshot the whole group once, including the lead entity.
+			local members = main_ent.CONSTRAINED_DATA
+			for v, constrained_ent in ipairs(members) do
 				if !IsValid(constrained_ent) then continue end
 				constrained_vel[v] = constrained_ent:GetVelocity()
 				constrained_ang[v] = constrained_ent:GetAngles()
 			end
 
-			for _, constrained_ent in ipairs(main_ent.CONSTRAINED_DATA) do	// includes itself
+			for _, constrained_ent in ipairs(members) do
 				if main_ent == constrained_ent then continue end
 				if !constrained_ent:IsValid() or InfMap.filter_entities(constrained_ent) then continue end
-				local phys = constrained_ent:GetPhysicsObject()
-				if constrained_ent != main_ent then
-					constrained_ent:ForcePlayerDrop()
-				end
-				//if constrained_ent.CHUNK_OFFSET != main_ent.CHUNK_OFFSET then continue end
+				constrained_ent:ForcePlayerDrop()
 				local delta_pos = pos + (constrained_ent:InfMap_GetPos() - main_ent_pos)
 				update_entity(constrained_ent, delta_pos, final_chunk_offset)
 			end
@@ -166,96 +167,138 @@ hook.Add("Think", "infinite_chunkmove", function()
 			update_entity(main_ent, pos, final_chunk_offset)
 
 			// set vel+ang after teleport on constrained props
-			for v, constrained_ent in ipairs(main_ent.CONSTRAINED_DATA) do
+			for v, constrained_ent in ipairs(members) do
 				unfucked_SetVelAng(constrained_ent,constrained_vel[v],constrained_ang[v])
 			end
-			//set vel+ang on main prop after teleport
-			unfucked_SetVelAng(main_ent,main_vel,main_ang)
-
-		else 
 			InfMap.reset_constrained_data(main_ent)
 		end
 	end
 end)
 
-// collision with props crossing through chunk bounderies
-local co = coroutine.create(function()
-	while true do 
-		local err, str = pcall(function()
-		for _, ent in ipairs(ents.GetAll()) do
-			if !IsValid(ent) then continue end
-			if InfMap.filter_entities(ent) then continue end
-
-			/////////////////////////////////
-
-			if !ent.CHUNK_OFFSET then continue end
-			if !ent:IsSolid() or !ent:GetModel() then continue end
-			if IsValid(ent:GetParent()) then continue end
-
-			//if ent:GetVelocity() == Vector() then continue end
-			// player support
-			if ent:IsPlayer() and (ent:GetMoveType() == MOVETYPE_NOCLIP or !ent:Alive()) then continue end
-
-			// check all surrounding chunks with a fast check using radius instead of bounding box
-			local bounding_radius = ent:BoundingRadius()	// no tiny props, too much computation
-			if bounding_radius < 10 then continue end
-
-			if !InfMap.in_chunk(ent:InfMap_GetPos(), InfMap.chunk_size - bounding_radius) then
-				ent.CHUNK_CLONES = ent.CHUNK_CLONES or {}
-				local i = 0
-				local aabb_min, aabb_max = ent:InfMap_WorldSpaceAABB()
-				for z = -1, 1 do
-					for y = -1, 1 do
-						for x = -1, 1 do
-							// never clone in the same chunk the object is already in
-							if x == 0 and y == 0 and z == 0 then continue end
-
-							i = i + 1
-
-							// if in chunk next to it, clone
-							local chunk_pos = Vector(x, y, z) * InfMap.chunk_size * 2
-							local chunk_min = chunk_pos - Vector(1, 1, 1) * InfMap.chunk_size
-							local chunk_max = chunk_pos + Vector(1, 1, 1) * InfMap.chunk_size
-							//debugoverlay.Box(chunk_pos, chunk_min, chunk_max, 0.1, Color(255, 0, 255, 0))
-
-							if InfMap.intersect_box(aabb_min, aabb_max, chunk_min, chunk_max) then
-								// dont clone 2 times
-								if IsValid(ent.CHUNK_CLONES[i]) then continue end
-
-								// clone object
-								local e = ents.Create("infmap_clone")
-								e:SetReferenceData(ent, Vector(x, y, z))
-								e:Spawn()
-								ent.CHUNK_CLONES[i] = e
-							else
-								if !ent.CHUNK_CLONES[i] then continue end
-								// remove cloned object if its moved out of chunk
-								SafeRemoveEntity(ent.CHUNK_CLONES[i])
-								ent.CHUNK_CLONES[i] = nil
-							end
-						end
-					end
-				end	
-			else
-				// outside of area for cloning to happen, remove all clones
-				if ent.CHUNK_CLONES then
-					for _, e in pairs(ent.CHUNK_CLONES) do
-						SafeRemoveEntity(e)
-					end
-					ent.CHUNK_CLONES = nil
-				end
+// Reuse the 26 adjacent chunk bounds for every parent in this map.
+local neighbors, neighbor_size = {}, nil
+local function prepare_neighbors(size)
+	if size == neighbor_size then return end
+	neighbor_size = size
+	local extent = Vector(size, size, size)
+	local index = 0
+	for z = -1, 1 do
+		for y = -1, 1 do
+			for x = -1, 1 do
+				if x == 0 and y == 0 and z == 0 then continue end
+				index = index + 1
+				local offset = Vector(x, y, z)
+				local center = offset * (2 * size)
+				neighbors[index] = {offset = offset, mins = center - extent, maxs = center + extent}
 			end
-			coroutine.yield()
 		end
-		end)
-		if !err then print(str) end
-		coroutine.yield()
 	end
+end
+
+local active, checked = {}, {}
+function InfMap.clear_chunk_clones(ent)
+	active[ent] = nil
+	if !ent.CHUNK_CLONES then return end
+	for _, clone in pairs(ent.CHUNK_CLONES) do
+		SafeRemoveEntity(clone)
+	end
+	ent.CHUNK_CLONES = nil
+	ent.InfMapCloneRetry = nil
+end
+
+hook.Add("EntityRemoved", "infinite_clone_cleanup", function(ent)
+	if active[ent] then InfMap.clear_chunk_clones(ent) end
 end)
 
-// cross chunk collision
+local function clone_radius(ent)
+	if !ent.CHUNK_OFFSET or ent:IsMarkedForDeletion() or InfMap.filter_entities(ent) then return end
+	if !ent:IsSolid() or !ent:GetModel() or IsValid(ent:GetParent()) then return end
+	if ent:IsPlayer() and (ent:GetMoveType() == MOVETYPE_NOCLIP or !ent:Alive()) then return end
+	local radius = ent:BoundingRadius()
+	if radius >= 10 then return radius end
+end
+
+local function spawn_clone(ent, offset)
+	local clone = ents.Create("infmap_clone")
+	if !IsValid(clone) then return nil, "ents.Create failed" end
+	local ok, err = pcall(function()
+		clone:SetReferenceData(ent, offset)
+		clone:Spawn()
+	end)
+	if ok and IsValid(clone) and !clone:IsMarkedForDeletion() then return clone end
+	SafeRemoveEntity(clone)
+	return nil, err or "physics initialization failed"
+end
+
+local function update_clones(ent)
+	if checked[ent] then return end
+	checked[ent] = true
+	if !IsValid(ent) then
+		active[ent] = nil
+		return
+	end
+
+	local radius = clone_radius(ent)
+	if !radius or InfMap.in_chunk(ent:InfMap_GetPos(), InfMap.chunk_size - radius) then
+		if ent.CHUNK_CLONES then InfMap.clear_chunk_clones(ent) end
+		return
+	end
+
+	prepare_neighbors(InfMap.chunk_size)
+	local mins, maxs = ent:InfMap_WorldSpaceAABB()
+	local clones = ent.CHUNK_CLONES or {}
+	for i, cell in ipairs(neighbors) do
+		local clone = clones[i]
+		if !InfMap.intersect_box(mins, maxs, cell.mins, cell.maxs) then
+			if clone then
+				SafeRemoveEntity(clone)
+				clones[i] = nil
+			end
+		elseif !IsValid(clone) or clone:IsMarkedForDeletion() then
+			if ent.InfMapCloneRetry and CurTime() < ent.InfMapCloneRetry then continue end
+			local created, err = spawn_clone(ent, cell.offset)
+			clones[i] = created
+			if !created then
+				if !ent.InfMapCloneRetry then
+					ErrorNoHalt("[InfMap] Cannot clone " .. tostring(ent) .. " in chunk " .. InfMap.ezcoord(ent.CHUNK_OFFSET + cell.offset) .. " (" .. tostring(err) .. ")\n")
+				end
+				ent.InfMapCloneRetry = CurTime() + 1
+			else
+				ent.InfMapCloneRetry = nil
+			end
+		else
+			clone:SyncToParent()
+		end
+	end
+
+	if next(clones) or ent.InfMapCloneRetry then
+		ent.CHUNK_CLONES = clones
+		active[ent] = true
+	else
+		ent.CHUNK_CLONES = nil
+		active[ent] = nil
+	end
+end
+
+// Check movers and existing clones every server frame. Spread the other
+// entities over at most eight frames, sharing the movement scan's snapshot.
+local cursor = 1
 hook.Add("Think", "infinite_ccc", function()
-	coroutine.resume(co)
+	table.Empty(checked)
+	for ent in pairs(active) do
+		update_clones(ent)
+	end
+	for _, ent in ipairs(all_ents) do
+		update_clones(ent)
+	end
+	background = background or ents.GetAll()
+	local count = #background
+	if cursor > count then cursor = 1 end
+	local last = math.min(count, cursor + math.max(32, math.ceil(count / 8)) - 1)
+	for index = cursor, last do
+		update_clones(background[index])
+	end
+	cursor = last + 1
 end)
 
 // when players spawn reset them to 0,0,0 chunk
@@ -280,18 +323,17 @@ local ent_unfilter = {
 	crossbow_bolt = true,
 }
 hook.Add("OnEntityCreated", "infinite_propreset", function(ent)
-	timer.Simple(0, function()	// let entity data table update
-		if IsValid(ent) then 
-			if ent.CHUNK_OFFSET then return end
-			if InfMap.filter_entities(ent) and !ent_unfilter[ent:GetClass()] then return end
-
-			local pos = Vector()
+	timer.Simple(0, function()
+		if !IsValid(ent) or ent:IsMarkedForDeletion() then return end
+		if InfMap.filter_entities(ent) and !ent_unfilter[ent:GetClass()] then return end
+		if !ent.CHUNK_OFFSET then
 			local owner = ent:GetOwner()
 			if !IsValid(owner) then owner = ent:GetParent() end
-			if IsValid(owner) and owner.CHUNK_OFFSET then
-				pos = owner.CHUNK_OFFSET
-			end
-			InfMap.prop_update_chunk(ent, pos)
+			InfMap.prop_update_chunk(ent, IsValid(owner) and owner.CHUNK_OFFSET or Vector())
+		end
+		// SetPos may have assigned an offset before Spawn made the entity solid.
+		if IsValid(ent) and ent.CHUNK_OFFSET and !ent:IsMarkedForDeletion() then
+			hook.Run("InfMapEnsureCollision", ent, ent.CHUNK_OFFSET)
 		end
 	end)
 end)

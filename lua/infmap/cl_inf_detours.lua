@@ -13,7 +13,7 @@ end
 
 EntityMT.InfMap_GetPos = EntityMT.InfMap_GetPos or EntityMT.GetPos
 function EntityMT:GetPos()
-	if invalid_chunk(self, LocalPlayer()) then return self:InfMap_GetPos(pos) end
+	if invalid_chunk(self, LocalPlayer()) then return self:InfMap_GetPos() end
 	return InfMap.unlocalize_vector(self:InfMap_GetPos(), self.CHUNK_OFFSET - LocalPlayer().CHUNK_OFFSET)
 end
 
@@ -28,6 +28,13 @@ EntityMT.InfMap_LocalToWorld = EntityMT.InfMap_LocalToWorld or EntityMT.LocalToW
 function EntityMT:LocalToWorld(pos)
 	if invalid_chunk(self, LocalPlayer()) then return self:InfMap_LocalToWorld(pos) end
 	return InfMap.unlocalize_vector(self:InfMap_LocalToWorld(pos), self.CHUNK_OFFSET - LocalPlayer().CHUNK_OFFSET)
+end
+
+EntityMT.InfMap_WorldToLocal = EntityMT.InfMap_WorldToLocal or EntityMT.WorldToLocal
+function EntityMT:WorldToLocal(pos)
+	if invalid_chunk(self, LocalPlayer()) then return self:InfMap_WorldToLocal(pos) end
+	local offset = InfMap.unlocalize_vector(vector_origin, self.CHUNK_OFFSET - LocalPlayer().CHUNK_OFFSET)
+	return self:InfMap_WorldToLocal(pos - offset)
 end
 
 EntityMT.InfMap_WorldSpaceCenter = EntityMT.InfMap_WorldSpaceCenter or EntityMT.WorldSpaceCenter
@@ -73,17 +80,6 @@ function ents.FindInBox(v1, v2)
 	return results
 end
 
-InfMap.FindInSphere = InfMap.FindInSphere or ents.FindInSphere
-function ents.FindInSphere(pos, radius)
-	local entlist = ents.GetAll()
-	local results = {}
-	local radSqr = radius * radius
-	for k, v in ipairs(entlist) do
-		if v:WorldSpaceCenter():DistToSqr(pos) <= radSqr then table.insert(results,v) end
-	end
-	return results
-end
-
 InfMap.FindInCone = InfMap.FindInCone or ents.FindInCone
 function ents.FindInCone(pos, normal, radius, angle_cos)
 	// not sure why, but findincone uses a box instead of sphere
@@ -110,67 +106,6 @@ hook.Add("EntityFireBullets", "infmap_detour", function(ent, data)
 		return true
 	end
 end)
-
-// traceline
-// faster lookup
-local istable = istable
-local IsEntity = IsEntity
-local function modify_trace_data(orig_data, trace_func, extra)
-	local data = {}
-	for k, v in pairs(orig_data) do
-		data[k] = v
-	end
-	local start_offset = LocalPlayer().CHUNK_OFFSET or Vector()
-	// #2 create filter and only hit entities in your chunk
-	local old_filter = data.filter
-	if !old_filter then 
-		data.filter = function(e) 
-			return e.CHUNK_OFFSET == start_offset
-		end
-	elseif IsEntity(old_filter) then // rip efficiency
-		data.filter = function(e)
-			return e.CHUNK_OFFSET == start_offset and e != old_filter
-		end 
-	elseif istable(old_filter) then	
-		data.filter = function(e)
-			for i = 1, #old_filter do 
-				if e == old_filter[i] then 
-					return false
-				end 
-			end
-			return e.CHUNK_OFFSET == start_offset
-		end
-	else // must be function
-		data.filter = function(e)
-			return old_filter(e) and e.CHUNK_OFFSET == start_offset
-		end
-	end
-	local hit_data = trace_func(data, extra)
-	local hit_ent = hit_data.Entity
-	if IsValid(hit_ent) then
-		if InfMap.disable_pickup[hit_ent:GetClass()] then
-			hit_data.Entity = game.GetWorld()
-			hit_data.HitWorld = true
-			hit_data.NonHitWorld = false // what the fuck garry?
-		end
-	end
-	return hit_data
-end
-// traceline
-InfMap.TraceLine = InfMap.TraceLine or util.TraceLine
-function util.TraceLine(data)
-	return modify_trace_data(data, InfMap.TraceLine)
-end
-// hull traceline
-InfMap.TraceHull = InfMap.TraceHull or util.TraceHull
-function util.TraceHull(data)
-	return modify_trace_data(data, InfMap.TraceHull)
-end
-// entity traceline
-InfMap.TraceEntity = InfMap.TraceEntity or util.TraceEntity
-function util.TraceEntity(data, ent)
-	return modify_trace_data(data, InfMap.TraceEntity, ent)
-end
 
 // particle detour
 net.Receive("infmap_particle", function()
