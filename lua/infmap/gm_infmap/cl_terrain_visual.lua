@@ -161,17 +161,26 @@ end
 
 -- Submit equal-alpha spans together. The final transparent sample flushes the row.
 local function drawCloudRow(y, layer, detail)
+	local noise, floor = InfMap.simplex.Noise3D, math.floor
+	local sampleY, sampleZ, bias = y / 30, layer / 50, layer * 0.015
+	local setColor, drawRect = surface.SetDrawColor, surface.DrawRect
 	local start, alpha = 0, 0
 	for x = 0, cloudSize do
 		local value = 0
 		if x < cloudSize then
-			local density = InfMap.simplex.Noise3D(x / 30, y / 30, layer / 50) - layer * 0.015
-			value = math.Clamp(math.floor(density * 1024 + detail[x]), 0, 255)
+			local density = noise(x / 30, sampleY, sampleZ) - bias
+			local opacity = density * 1024 + detail[x]
+			-- Only partially transparent samples need rounding.
+			if opacity >= 255 then
+				value = 255
+			elseif opacity > 0 then
+				value = floor(opacity)
+			end
 		end
 		if value ~= alpha then
 			if alpha > 0 then
-				surface.SetDrawColor(255, 255, 255, alpha)
-				surface.DrawRect(start, y, x - start, 1)
+				setColor(255, 255, 255, alpha)
+				drawRect(start, y, x - start, 1)
 			end
 			start, alpha = x, value
 		end
@@ -193,8 +202,9 @@ local function generateClouds()
 	-- Share the 2D detail between layers and yield once per scanline.
 	local detail = {}
 	for y = 0, cloudSize - 1 do
+		local noise, sampleY = InfMap.simplex.Noise2D, y / 7
 		for x = 0, cloudSize - 1 do
-			detail[x] = (InfMap.simplex.Noise2D(x / 7, y / 7) + 1) * 128
+			detail[x] = (noise(x / 7, sampleY) + 1) * 128
 		end
 		for layer = 1, cloudLayers do
 			renderCloudRow(y, layer, detail)

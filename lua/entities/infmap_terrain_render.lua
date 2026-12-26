@@ -25,9 +25,9 @@ local function appendQuad(triangles, a, b, c, d)
 end
 
 function ENT:GenerateMesh(heightFunction, chunk, delay)
-	local half = InfMap.megachunk_size
 	local resolution = InfMap.chunk_resolution
-	local side = half * resolution * 2
+	local halfSide = InfMap.megachunk_size * resolution
+	local side = halfSide * 2
 	local step = InfMap.chunk_size * 2 / resolution
 	local triangles = {}
 	self.TRIANGLES = triangles
@@ -41,11 +41,12 @@ function ENT:GenerateMesh(heightFunction, chunk, delay)
 		local previous
 		for iy = 0, side do
 			local row = {}
-			local y = iy - half * resolution
+			local y = iy - halfSide
+			local sampleY, localY = y / resolution, y * step
 			for ix = 0, side do
-				local x = ix - half * resolution
-				local height = heightFunction(chunk[1] + x / resolution, chunk[2] + y / resolution)
-				row[ix] = Vector(x * step, y * step, height)
+				local x = ix - halfSide
+				local height = heightFunction(chunk[1] + x / resolution, chunk[2] + sampleY)
+				row[ix] = Vector(x * step, localY, height)
 				self.CHUNK_MIN = math.min(self.CHUNK_MIN, height)
 				self.CHUNK_MAX = math.max(self.CHUNK_MAX, height)
 				if previous and ix > 0 then
@@ -66,12 +67,14 @@ local function buildRenderMesh(tile, playerChunk)
 
 	local result = Mesh()
 	mesh.Begin(result, MATERIAL_TRIANGLES, #tile.TRIANGLES / 3)
+	local position, texCoord, normal = mesh.Position, mesh.TexCoord, mesh.Normal
+	local userData, advanceVertex = mesh.UserData, mesh.AdvanceVertex
 	for _, vertex in ipairs(tile.TRIANGLES) do
-		mesh.Position(vertex[1])
-		mesh.TexCoord(0, vertex[2], vertex[3])
-		mesh.Normal(vertex[4])
-		mesh.UserData(1, 1, 1, 1)
-		mesh.AdvanceVertex()
+		position(vertex[1])
+		texCoord(0, vertex[2], vertex[3])
+		normal(vertex[4])
+		userData(1, 1, 1, 1)
+		advanceVertex()
 	end
 	mesh.End()
 	return {Mesh = result, Material = defaultMaterial, Matrix = matrix}

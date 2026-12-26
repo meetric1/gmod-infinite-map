@@ -7,6 +7,7 @@
 AddCSLuaFile()
 
 local math = math
+local floor, band = math.floor, bit.band
 local ipairs = ipairs
 
 local simplex = {}
@@ -55,10 +56,14 @@ end
 zero_based(Gradients3D)
 zero_based(Gradients4D)
 
-local perm = {}
+-- The last lookup in 2D and 3D selects one of the same twelve gradients.
+-- Resolve it once for both halves of the permutation table.
+local perm, gradient = {}, {}
 for i = 1, #p do
 	perm[i - 1] = p[i]
 	perm[i + 255] = p[i]
+	gradient[i - 1] = Gradients3D[p[i] % 12]
+	gradient[i + 255] = gradient[i - 1]
 end
 
 -- The six pairwise comparisons in Noise4D select one of 24 valid rankings.
@@ -78,21 +83,23 @@ local F2, G2 = 0.5 * (math.sqrt(3.0) - 1.0), (3.0 - math.sqrt(3.0)) / 6.0
 local F3, G3 = 1.0 / 3.0, 1.0 / 6.0
 local F4, G4 = (math.sqrt(5.0) - 1.0) / 4.0, (5.0 - math.sqrt(5.0)) / 20.0
 
+local G2x2, G3x2, G3x3 = 2.0 * G2, 2.0 * G3, 3.0 * G3
+
 -- Each corner contributes a gradient dot product weighted by t^4. Keep
 -- these scalar to avoid allocating a vector per corner during generation.
-local function corner2(index, x, y)
+local function corner2(i, j, x, y)
 	local t = 0.5 - x*x - y*y
 	if t < 0 then return 0.0 end
 	t = t * t
-	local g = Gradients3D[index]
+	local g = gradient[i + perm[j]]
 	return t * t * (g[1]*x + g[2]*y)
 end
 
-local function corner3(index, x, y, z)
+local function corner3(i, j, k, x, y, z)
 	local t = 0.5 - x*x - y*y - z*z
 	if t < 0 then return 0.0 end
 	t = t * t
-	local g = Gradients3D[index]
+	local g = gradient[i + perm[j + perm[k]]]
 	return t * t * (g[1]*x + g[2]*y + g[3]*z)
 end
 
@@ -116,7 +123,7 @@ function simplex.Noise2D(x, y)
 	if row and row[y] then return row[y] end
 
 	local s = (x + y) * F2
-	local i, j = math.floor(x + s), math.floor(y + s)
+	local i, j = floor(x + s), floor(y + s)
 	local t = (i + j) * G2
 	local x0, y0 = x - (i - t), y - (j - t)
 
@@ -124,27 +131,15 @@ function simplex.Noise2D(x, y)
 	local i1, j1 = 0, 1
 	if x0 > y0 then i1, j1 = 1, 0 end
 	local x1, y1 = x0 - i1 + G2, y0 - j1 + G2
-	local x2, y2 = x0 - 1.0 + 2.0*G2, y0 - 1.0 + 2.0*G2
+	local x2, y2 = x0 - 1.0 + G2x2, y0 - 1.0 + G2x2
 
-	local ii, jj = bit.band(i, 255), bit.band(j, 255)
-	local n0 = corner2(perm[ii + perm[jj]] % 12, x0, y0)
-	local n1 = corner2(perm[ii + i1 + perm[jj + j1]] % 12, x1, y1)
-	local n2 = corner2(perm[ii + 1 + perm[jj + 1]] % 12, x2, y2)
+	local ii, jj = band(i, 255), band(j, 255)
+	local n0 = corner2(ii, jj, x0, y0)
+	local n1 = corner2(ii + i1, jj + j1, x1, y1)
+	local n2 = corner2(ii + 1, jj + 1, x2, y2)
 	local value = 70.0 * (n0 + n1 + n2)
 	if row then row[y] = value end
 	return value
-end
-
--- Return the offsets of the two intermediate corners of the tetrahedron.
-local function tetrahedron(x, y, z)
-	if x >= y then
-		if y >= z then return 1, 0, 0, 1, 1, 0 end -- XYZ
-		if x >= z then return 1, 0, 0, 1, 0, 1 end -- XZY
-		return 0, 0, 1, 1, 0, 1                    -- ZXY
-	end
-	if y < z then return 0, 0, 1, 0, 1, 1 end     -- ZYX
-	if x < z then return 0, 1, 0, 0, 1, 1 end     -- YZX
-	return 0, 1, 0, 1, 1, 0                       -- YXZ
 end
 
 function simplex.Noise3D(x, y, z)
@@ -152,19 +147,38 @@ function simplex.Noise3D(x, y, z)
 	if row and row[z] then return row[z] end
 
 	local s = (x + y + z) * F3
-	local i, j, k = math.floor(x + s), math.floor(y + s), math.floor(z + s)
+	local i, j, k = floor(x + s), floor(y + s), floor(z + s)
 	local t = (i + j + k) * G3
 	local x0, y0, z0 = x - (i - t), y - (j - t), z - (k - t)
-	local i1, j1, k1, i2, j2, k2 = tetrahedron(x0, y0, z0)
-	local x1, y1, z1 = x0 - i1 + G3, y0 - j1 + G3, z0 - k1 + G3
-	local x2, y2, z2 = x0 - i2 + 2.0*G3, y0 - j2 + 2.0*G3, z0 - k2 + 2.0*G3
-	local x3, y3, z3 = x0 - 1.0 + 3.0*G3, y0 - 1.0 + 3.0*G3, z0 - 1.0 + 3.0*G3
 
-	local ii, jj, kk = bit.band(i, 255), bit.band(j, 255), bit.band(k, 255)
-	local n0 = corner3(perm[ii + perm[jj + perm[kk]]] % 12, x0, y0, z0)
-	local n1 = corner3(perm[ii + i1 + perm[jj + j1 + perm[kk + k1]]] % 12, x1, y1, z1)
-	local n2 = corner3(perm[ii + i2 + perm[jj + j2 + perm[kk + k2]]] % 12, x2, y2, z2)
-	local n3 = corner3(perm[ii + 1 + perm[jj + 1 + perm[kk + 1]]] % 12, x3, y3, z3)
+	-- Select the two intermediate corners directly. This runs once per cloud
+	-- sample, so avoid a helper call returning six offsets. Keep ties in XYZ order.
+	local i1, j1, k1, i2, j2, k2
+	if x0 >= y0 then
+		if y0 >= z0 then
+			i1, j1, k1, i2, j2, k2 = 1, 0, 0, 1, 1, 0 -- XYZ
+		elseif x0 >= z0 then
+			i1, j1, k1, i2, j2, k2 = 1, 0, 0, 1, 0, 1 -- XZY
+		else
+			i1, j1, k1, i2, j2, k2 = 0, 0, 1, 1, 0, 1 -- ZXY
+		end
+	elseif y0 < z0 then
+		i1, j1, k1, i2, j2, k2 = 0, 0, 1, 0, 1, 1 -- ZYX
+	elseif x0 < z0 then
+		i1, j1, k1, i2, j2, k2 = 0, 1, 0, 0, 1, 1 -- YZX
+	else
+		i1, j1, k1, i2, j2, k2 = 0, 1, 0, 1, 1, 0 -- YXZ
+	end
+
+	local x1, y1, z1 = x0 - i1 + G3, y0 - j1 + G3, z0 - k1 + G3
+	local x2, y2, z2 = x0 - i2 + G3x2, y0 - j2 + G3x2, z0 - k2 + G3x2
+	local x3, y3, z3 = x0 - 1.0 + G3x3, y0 - 1.0 + G3x3, z0 - 1.0 + G3x3
+
+	local ii, jj, kk = band(i, 255), band(j, 255), band(k, 255)
+	local n0 = corner3(ii, jj, kk, x0, y0, z0)
+	local n1 = corner3(ii + i1, jj + j1, kk + k1, x1, y1, z1)
+	local n2 = corner3(ii + i2, jj + j2, kk + k2, x2, y2, z2)
+	local n3 = corner3(ii + 1, jj + 1, kk + 1, x3, y3, z3)
 	local value = 32.0 * (n0 + n1 + n2 + n3)
 	if row then row[z] = value end
 	return value
@@ -189,8 +203,8 @@ function simplex.Noise4D(x, y, z, w)
 	if row and row[w] then return row[w] end
 
 	local s = (x + y + z + w) * F4
-	local i, j = math.floor(x + s), math.floor(y + s)
-	local k, l = math.floor(z + s), math.floor(w + s)
+	local i, j = floor(x + s), floor(y + s)
+	local k, l = floor(z + s), floor(w + s)
 	local t = (i + j + k + l) * G4
 	local x0, y0 = x - (i - t), y - (j - t)
 	local z0, w0 = z - (k - t), w - (l - t)
@@ -205,7 +219,7 @@ function simplex.Noise4D(x, y, z, w)
 	local x3, y3, z3, w3 = x0 - i3 + 3.0*G4, y0 - j3 + 3.0*G4, z0 - k3 + 3.0*G4, w0 - l3 + 3.0*G4
 	local x4, y4, z4, w4 = x0 - 1.0 + 4.0*G4, y0 - 1.0 + 4.0*G4, z0 - 1.0 + 4.0*G4, w0 - 1.0 + 4.0*G4
 
-	local ii, jj, kk, ll = bit.band(i, 255), bit.band(j, 255), bit.band(k, 255), bit.band(l, 255)
+	local ii, jj, kk, ll = band(i, 255), band(j, 255), band(k, 255), band(l, 255)
 	local n0 = corner4(gradient4(ii, jj, kk, ll), x0, y0, z0, w0)
 	local n1 = corner4(gradient4(ii+i1, jj+j1, kk+k1, ll+l1), x1, y1, z1, w1)
 	local n2 = corner4(gradient4(ii+i2, jj+j2, kk+k2, ll+l2), x2, y2, z2, w2)
