@@ -301,6 +301,35 @@ hook.Add("PlayerSpawnedProp", "infmap_spawn_clearance", function(ply, model, pro
 	end
 end)
 
+-- Sandbox puts the stock airboat's origin on the hit point. Its hull extends
+-- several units below that point and can catch inside a terrain triangle.
+local function clear_airboat(ply, boat, origin)
+	if not IsValid(boat) or boat.PhysicsObjects or IsValid(boat:GetParent()) then return end
+	if boat:GetPos() ~= origin or boat:IsPlayerHolding() then return end
+	local phys = boat:GetPhysicsObject()
+	if not IsValid(phys) or not phys:IsMotionEnabled() then return end
+
+	local lift = Vector(0, 0, 5)
+	local ground = util.TraceLine({
+		start = origin + lift,
+		endpos = origin - Vector(0, 0, 1),
+		filter = {boat, ply}
+	})
+	if not ground or not ground.InfMapCollider or ground.StartSolid then return end
+	if ground.HitNormal[3] > 0.5 and ground.HitPos:DistToSqr(origin) <= 1 then
+		boat:SetPos(origin + lift)
+	end
+end
+
+hook.Add("PlayerSpawnedVehicle", "infmap_airboat_clearance", function(ply, boat)
+	if not IsValid(boat) or boat:GetClass() ~= "prop_vehicle_airboat" then return end
+	if boat.VehicleName ~= "Airboat" or boat:GetModel() ~= "models/airboat.mdl" then return end
+	local origin = boat:GetPos()
+	if InfMap.water_height and origin[3] <= InfMap.water_height then return end
+	-- The duplicator assigns PhysicsObjects after this hook returns.
+	timer.Simple(0, function() clear_airboat(ply, boat, origin) end)
+end)
+
 hook.Add("PreRegisterSWEP", "infmap_toolgundetour", function(SWEP, class)
 	if class ~= "gmod_tool" then return end
 	SWEP.InfMap_DoShootEffect = SWEP.InfMap_DoShootEffect or SWEP.DoShootEffect

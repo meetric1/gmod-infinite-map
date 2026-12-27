@@ -67,3 +67,13 @@ Use a private Sandbox session on `gm_infmap` with no other addons. For compariso
 5. Repeat with third-person view and a custom render override. Both should keep their existing behavior. Switch views and leave the vehicle at the seam. Check that no temporary overrides or teleport points remain.
 
 The Lua tests use simulated engine calls. Native wheel contacts, interpolation and cockpit rendering require an in-game check.
+
+## Airboat spawning and cross-chunk interaction
+
+Use the stock Sandbox spawn menu in a private `gm_infmap` session. Disable other addons and choose flat grass away from the metal spawn pad.
+
+1. Spawn the Airboat on the ground, wait about 0.8 seconds, enter and leave the throttle idle. It should settle near the hit point and accelerate normally when you press forward. Repeat with different headings and in a neighboring chunk. Check that a raised spawn, a frozen prop platform, a duplicated boat and an underwater spawn get no extra lift.
+2. Put a crate, two unfrozen human ragdolls and a Jeep a few hundred units beyond X = 10,000. Watch the ragdolls fall and come to rest. Walk across and back while keeping the group in view. Repeat looking the other way. Check that both bodies stay visible, in the same poses relative to the crate. Check a frozen pose straddling the seam too.
+3. With the crate across the boundary, aim at it and press the physgun beam. Sweep sideways and release. Repeat with the beam already on before aiming, a frozen crate, a crate centered seven units beyond the seam and a welded pair. Check the original entity moves, the weld keeps its spacing and right-click freeze persists. Carry a prop across in both directions while a second player watches.
+4. Deny the target in a server `PhysgunPickup` hook. Verify no pickup occurs and the frozen prop stays at the original world position and chunk. Repeat with a world-anchored group. Remove the test hook before testing ordinary pickups again.
+5. Send an unfrozen ragdoll through the seam in both directions. Repeat while the viewer crosses. Look for an abrupt rotation, disappearance or a pose drawn on the opposite side of the map. Compare the per-bone angles, velocity and spin immediately before and after the server wrap.

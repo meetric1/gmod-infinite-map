@@ -1290,6 +1290,248 @@ check("Passenger pod wraps without using a wheel controller",function()
     return vehicleWrap("prop_vehicle_prisoner_pod","seat",-1)
 end)
 
+check("Native ragdoll wraps preserve every body's pose, velocity and spin",function()
+    for _,sign in ipairs({1,-1}) do
+        local e=env(true)
+        e.MOVETYPE_VPHYSICS=6
+        local origin=vec(sign*10004,80,90)
+        local rag=e.entity(origin)
+        rag.class,rag.IsRagdoll="prop_ragdoll",yes
+        rag.GetMoveType=function() return e.MOVETYPE_VPHYSICS end
+        local bodies={}
+        for i=0,3 do
+            local offset=vec(i*3,-i*4,i*8)
+            local body=e.entity(origin+offset)
+            body.IsMoveable,body.IsCollisionEnabled=yes,yes
+            body.GetFrictionSnapshot=function() return {} end
+            body.angle,body.velocity,body.spin=90+i,vec(sign*120,0,i),vec(3,4,i)
+            body.initial={offset,body.angle,body.velocity,body.spin}
+            function body:GetAngleVelocity() return self.spin end
+            function body:SetAngleVelocity(v) self.spin=v end
+            function body:InfMap_SetPos() error("body moved separately") end
+            bodies[i]=body
+        end
+        rag.GetPhysicsObjectCount=function() return 4 end
+        rag.GetPhysicsObject=function() return bodies[0] end
+        rag.GetPhysicsObjectNum=function(_,i) return bodies[i] end
+        rag.GetVelocity=function() return bodies[0].velocity end
+        local point,calls=nil,0
+        e.ents.Create=function(class)
+            assert(class=="point_teleport")
+            point=e.entity()
+            point.SetKeyValue,point.Activate=noop,noop
+            function point:Remove() self.invalid=true end
+            function point:Input(name,target)
+                assert(name=="Teleport" and target==rag)
+                calls=calls+1
+                for _,b in pairs(bodies) do
+                    b.pos=b.pos+(self.pos-rag.pos)
+                    b.velocity,b.spin=vec(),vec()
+                end
+                rag.pos=self.pos
+            end
+            return point
+        end
+        e.props={rag}
+        e.timers.infinite_chunkmove_update()
+        e.hooks.infinite_chunkmove()
+        assert(calls==1 and not e.IsValid(point) and #e.errors==0)
+        assert(rag.CHUNK_OFFSET==vec(sign) and rag:GetPos()==origin)
+        for _,b in pairs(bodies) do
+            local off,angle,v,spin=table.unpack(b.initial)
+            assert(b.pos==rag.pos+off and b.angle==angle and b.velocity==v and b.spin==spin)
+        end
+    end
+    return true
+end)
+
+do
+    local function physgunFixture(direction)
+        local e=env(true)
+        local ply=e.ply
+        e.IN_ATTACK,e.MOVETYPE_VPHYSICS=1,6
+        e.world.invalid=true
+        local weapon=e.entity()
+        weapon.class="weapon_physgun"
+        ply.pos,ply.CHUNK_OFFSET=vec(direction*9850),vec(3,-1,2)
+        ply.IsPlayer,ply.Alive,ply.InVehicle=yes,yes,no
+        ply.GetActiveWeapon=function() return weapon end
+        ply.GetWeapons=function() return {} end
+        ply.GetShootPos,ply.InfMap_GetShootPos=ply.GetPos,ply.InfMap_GetPos
+        local home=ply.CHUNK_OFFSET+vec(direction)
+        local function prop(x)
+            local ent=e.entity(vec(x*direction),home)
+            local phys={v=vec(12,-4,1),spin=vec(4,2,0),asleep=true,mobile=false}
+            phys.IsValid,phys.IsCollisionEnabled=yes,yes
+            phys.GetFrictionSnapshot=function() return {} end
+            function phys:GetVelocity() return self.v end
+            function phys:GetAngleVelocity() return self.spin end
+            function phys:SetVelocity(v) self.v=v end
+            function phys:SetAngleVelocity(v) self.spin=v end
+            function phys:IsAsleep() return self.asleep end
+            function phys:Sleep() self.asleep=true end
+            function phys:IsMotionEnabled() return self.mobile end
+            phys.IsMoveable,phys.SetAngles=phys.IsMotionEnabled,noop
+            function ent:InfMap_SetPos(pos)
+                self.pos=pos
+                phys.v,phys.spin,phys.asleep=vec(),vec(),false
+            end
+            ent.GetMoveType=function() return e.MOVETYPE_VPHYSICS end
+            ent.GetPhysicsObjectCount=function() return 1 end
+            ent.GetPhysicsObject=function() return phys end
+            ent.GetPhysicsObjectNum=ent.GetPhysicsObject
+            ent.IsPlayerHolding=function() return ent.held end
+            return ent
+        end
+        local target=prop(-9900)
+        local other=prop(-9800)
+        local links={{Ent1=target,Ent2=other}}
+        e.constraint.GetTable=function(item) return item==ply and {} or links end
+        e.target=target
+        e.realTrace=e.util.TraceLine
+        e.traceCount=0
+        e.util.TraceLine=function(t)
+            assert(t.filter==ply and t.start==ply:GetPos())
+            assert((t.endpos[1]-t.start[1])*direction>0)
+            e.traceCount=e.traceCount+1
+            return {Hit=true,Entity=e.target}
+        end
+        e.permissionCalls=0
+        e.hook.Add("PhysgunPickup","sandbox_policy",function()
+            e.permissionCalls=e.permissionCalls+1
+            return false
+        end)
+        local aim={Forward=function() return vec(direction) end}
+        local mv={KeyDown=yes}
+        local cmd={GetViewAngles=function() return aim end}
+        function e.attack()
+            e.hook.Run("SetupMove",ply,mv,cmd)
+            assert(e.permissionCalls==0,"attempted to invoke pickup policy directly")
+        end
+        return e,target,other,links,mv,weapon
+    end
+    for _,direction in ipairs({-1,1}) do
+        check("Physgun stages and releases an immobile welded pair, direction "..direction,function()
+            local e,ent,other=physgunFixture(direction)
+            local a,b,home=ent:GetPos(),other:GetPos(),ent.CHUNK_OFFSET
+            e.attack()
+            if ent.CHUNK_OFFSET~=e.ply.CHUNK_OFFSET or other.CHUNK_OFFSET~=e.ply.CHUNK_OFFSET then return false end
+            if ent:GetPos()~=a or other:GetPos()~=b then return false end
+            ent.held=true
+            e.hook.Run("OnPhysgunPickup",e.ply,ent)
+            e.flush()
+            if ent.CHUNK_OFFSET~=e.ply.CHUNK_OFFSET then return false end
+            ent.held=false
+            e.hook.Run("PhysgunDrop",e.ply,ent)
+            e.flush()
+            return ent.CHUNK_OFFSET==home and other.CHUNK_OFFSET==home and ent:GetPos()==a and other:GetPos()==b
+        end)
+    end
+    check("Physgun rolls back a denied pickup without waking or accelerating the pair",function()
+        local e,ent,other=physgunFixture(1)
+        local a,b,home=ent:GetPos(),other:GetPos(),ent.CHUNK_OFFSET
+        e.attack()
+        if ent.CHUNK_OFFSET~=e.ply.CHUNK_OFFSET then return false end
+        e.flush()
+        for _,item in ipairs({ent,other}) do
+            local phys=item:GetPhysicsObject()
+            if item.CHUNK_OFFSET~=home or not phys:IsAsleep() or phys:IsMotionEnabled() then return false end
+            if phys:GetVelocity()~=vec(12,-4,1) or phys:GetAngleVelocity()~=vec(4,2,0) then return false end
+        end
+        return ent:GetPos()==a and other:GetPos()==b
+    end)
+    check("Physgun freeze rebases a prop pushed through the seam",function()
+        local e,ent,other=physgunFixture(1)
+        local home=ent.CHUNK_OFFSET
+        ent.pos,ent.CHUNK_OFFSET=vec(10023),e.ply.CHUNK_OFFSET
+        other.pos,other.CHUNK_OFFSET=vec(10067),e.ply.CHUNK_OFFSET
+        e.hook.Run("OnPhysgunFreeze",e.ply:GetActiveWeapon(),ent:GetPhysicsObject(),ent,e.ply)
+        e.flush()
+        return ent.CHUNK_OFFSET==home and other.CHUNK_OFFSET==home and ent.pos==vec(-9977) and other.pos==vec(-9933)
+    end)
+    for _,reason in ipairs({"held","parent","world","outside bounds","collision helper"}) do
+        check("Physgun stages no member when constrained to "..reason,function()
+            local e,ent,other,links=physgunFixture(1)
+            if reason=="held" then other.held=true
+            elseif reason=="parent" then other.GetParent=function() return e.ply end
+            elseif reason=="world" then links[2]={Ent1=other,Ent4=e.world}
+            elseif reason=="outside bounds" then other.pos=vec(-3100)
+            elseif reason=="collision helper" then other.class="infmap_clone" end
+            e.attack()
+            return e.traceCount==1 and ent.notifications==nil and other.notifications==nil
+        end)
+    end
+    check("Physgun skips traces away from seams, without attack or with another weapon",function()
+        local e,ent,_,_,mv,weapon=physgunFixture(1)
+        mv.KeyDown=no
+        e.attack()
+        mv.KeyDown=yes
+        weapon.class="weapon_pistol"
+        e.attack()
+        weapon.class="weapon_physgun"
+        e.ply.pos=vec()
+        e.attack()
+        return e.traceCount==0 and ent.notifications==nil
+    end)
+
+    check("Held attack does not repeatedly move a denied target",function()
+        local e,ent,_,_,mv=physgunFixture(1)
+        local home=ent.CHUNK_OFFSET
+        e.attack()
+        e.flush()
+        if ent.CHUNK_OFFSET~=home then return false end
+        local attempts=ent.notifications
+        for _=1,8 do e.attack() e.flush() end
+        if ent.notifications~=attempts then return false end
+        mv.KeyDown=no
+        e.attack()
+        mv.KeyDown=yes
+        e.attack()
+        return ent.CHUNK_OFFSET==e.ply.CHUNK_OFFSET
+    end)
+    check("Physgun can sweep onto a new prop while attack is held",function()
+        local e,ent,_,_,mv=physgunFixture(1)
+        e.target=nil
+        e.attack()
+        e.target=ent
+        e.attack()
+        ent.held=true
+        e.hook.Run("OnPhysgunPickup",e.ply,ent)
+        e.flush()
+        return ent.CHUNK_OFFSET==e.ply.CHUNK_OFFSET
+    end)
+    check("Physgun on a straddling clone moves the original and disables the clone",function()
+        local e,ent=physgunFixture(1)
+        ent.pos=vec(-9993)
+        local clone=e.entity(vec(10007),e.ply.CHUNK_OFFSET)
+        clone.class="infmap_clone"
+        clone.GetReferenceParent=function() return ent end
+        clone.SetNotSolid=function(self,b) self.disabled=b end
+        ent.CHUNK_CLONES={clone}
+        e.target,e.util.TraceLine=clone,e.realTrace
+        e.attack()
+        return ent.CHUNK_OFFSET==e.ply.CHUNK_OFFSET and clone.disabled and clone.marked
+    end)
+    check("Physgun carries the staged group across the seam with the player",function()
+        local e,ent,other=physgunFixture(1)
+        local home,a,b=ent.CHUNK_OFFSET,ent:GetPos(),other:GetPos()
+        e.attack()
+        ent.held=true
+        e.hook.Run("OnPhysgunPickup",e.ply,ent)
+        e.flush()
+        e.props={e.ply}
+        e.ply.pos,e.ply.velocity=vec(10005),vec(100)
+        e.timers.infinite_chunkmove_update()
+        e.hooks.infinite_chunkmove()
+        if e.ply.CHUNK_OFFSET~=home or ent.CHUNK_OFFSET~=home or other.CHUNK_OFFSET~=home then return false,
+            ("chunks %s %s %s"):format(e.ply.CHUNK_OFFSET[1],ent.CHUNK_OFFSET[1],other.CHUNK_OFFSET[1]) end
+        ent.held=false
+        e.hook.Run("PhysgunDrop",e.ply,ent)
+        e.flush()
+        return ent:GetPos()==a and other:GetPos()==b,("world %s %s"):format(ent:GetPos()[1],other:GetPos()[1])
+    end)
+end
+
 local function physicsFixture()
  local e=env(true)
  local item=e.entity()
@@ -1881,6 +2123,160 @@ do
             finish()
         end
         return true
+    end)
+end
+
+do
+    local function airboatFixture()
+        local e=realm(true)
+        local chunk=vec(2,-1,0)
+        local boat=e.entity(vec(3000,1500,-15),chunk)
+        boat.class,boat.VehicleName="prop_vehicle_airboat","Airboat"
+        boat.GetModel=function() return "models/airboat.mdl" end
+        boat.GetPhysicsObject=function() return {IsMotionEnabled=yes} end
+        e.InfMap.water_height=-5000
+        e.InfMap.disable_pickup.infmap_terrain_collider=true
+        e.ground=e.entity(vec(),chunk)
+        e.ground.class="infmap_terrain_collider"
+        e.InfMap.TraceLine=function(t)
+            e.traced=true
+            assert(not t.filter(boat) and t.filter(e.ground))
+            return {Hit=true,Entity=e.ground,HitPos=vec(3000,1500,e.floor or -15),
+                HitNormal=e.normal or vec(0,0,1),StartSolid=e.blocked}
+        end
+        local deferred
+        e.timer.Simple=function(delay,fn) assert(delay==0) deferred=fn end
+        local function spawn(after)
+            local handlers=e.events.PlayerSpawnedVehicle or {}
+            if handlers.infmap_airboat_clearance then handlers.infmap_airboat_clearance(e.ply,boat) end
+            if after then after(boat) end
+            if deferred then deferred() end
+        end
+        return e,boat,spawn
+    end
+    check("Stock airboat clears dry InfMap ground in a remote chunk",function()
+        local e,boat,spawn=airboatFixture()
+        spawn()
+        return e.traced and boat:GetPos()==vec(43000,-18500,-10) and boat.CHUNK_OFFSET==vec(2,-1)
+    end)
+    check("Airboat clearance preserves water, non-ground hits and existing clearance",function()
+        for _,case in ipairs({"water","underwater","prop","wall","blocked","raised"}) do
+            local e,boat,spawn=airboatFixture()
+            if case=="water" then boat.pos[3]=-5000 e.floor=-5000 end
+            if case=="underwater" then boat.pos[3]=-5050 e.floor=-5050 end
+            if case=="prop" then e.ground.class="prop_physics" end
+            if case=="wall" then e.normal=vec(0,1,0) end
+            if case=="blocked" then e.blocked=true end
+            if case=="raised" then boat.pos[3]=-10 end
+            local origin=boat:GetPos()
+            spawn()
+            assert(boat:GetPos()==origin,case)
+        end
+        return true
+    end)
+    check("Airboat clearance leaves other vehicles, pastes and changed placements alone",function()
+        for _,case in ipairs({"jeep","custom","model","dupe","moved","removed","parent","held","frozen"}) do
+            local e,boat,spawn=airboatFixture()
+            if case=="jeep" then boat.class="prop_vehicle_jeep" end
+            if case=="custom" then boat.VehicleName="Other" end
+            if case=="model" then boat.GetModel=function() return "other.mdl" end end
+            spawn(function(b)
+                if case=="dupe" then b.PhysicsObjects={} end
+                if case=="moved" then b.pos=vec(100) end
+                if case=="removed" then b.invalid=true end
+                if case=="parent" then b.GetParent=function() return e.ply end end
+                if case=="held" then b.IsPlayerHolding=yes end
+                if case=="frozen" then b.GetPhysicsObject=function() return {IsMotionEnabled=no} end end
+            end)
+            assert(not e.traced,case)
+        end
+        return true
+    end)
+end
+
+do
+    local function ragdollFixture()
+        local e=realm(false)
+        e.CreateClientConVar=function() return {GetBool=no} end
+        e.EyePos=function() return vec(9840) end
+        e.EyeAngles=function() return {Forward=function() return vec(1) end} end
+        e.cam={Start3D=function(pos) e.camera=pos end, End3D=function() e.camera=nil end}
+        e.render={}
+        loadModule(e,"infmap/sh_inf_networking")
+        loadModule(e,"infmap/cl_inf_chunks")
+        local rag=e.entity(vec(-9700),vec(1))
+        rag.class="prop_ragdoll"
+        rag.GetNoDraw,rag.IsDormant=no,no
+        rag.InfMap_WorldSpaceCenter=function(self) return self.pos end
+        rag.GetRenderBounds,rag.SetRenderBoundsWS=error,error
+        e.draws=0
+        function rag:DrawModel()
+            assert(e.camera==vec(-10160))
+            e.draws=e.draws+1
+        end
+        return e,rag,e.events.PreDrawOpaqueRenderables.infinite_player_render,
+            e.events.PostDrawOpaqueRenderables.infinite_player_render
+    end
+
+    check("Ragdolls draw once across seams with live poses and a 2D skybox",function()
+        local e,rag,pre,post=ragdollFixture()
+        e.InfMap.prop_update_chunk(rag,vec(1))
+        for i=1,3 do
+            rag.pos[1]=-9700+25*i
+            e.events.RenderScene["!infinite_update_visbounds"](e.EyePos())
+            pre()
+            if i==2 then rag:RenderOverride() end
+            post(false,true,false)
+            assert(e.draws==i and not e.camera)
+        end
+        e.InfMap.prop_update_chunk(rag,vec())
+        pre() post(false,true,false)
+        return e.draws==3 and not rag.RenderOverride and not rag.RENDER_BOUNDS
+    end)
+
+    check("Ragdoll fallback respects render passes, visibility, overrides and removal",function()
+        local e,rag,pre,post=ragdollFixture()
+        local old=function(self) self:DrawModel() end
+        rag.RenderOverride=old
+        e.InfMap.prop_update_chunk(rag,vec(1))
+        pre() post(true,false,false) post(false,true,true)
+        rag.GetNoDraw=yes
+        post()
+        rag.GetNoDraw,rag.IsDormant=no,yes
+        post()
+        rag.IsDormant=no
+        e.EyePos=function() return vec(10500) end
+        post()
+        assert(e.draws==0)
+        e.EyePos=function() return vec(9840) end
+        post()
+        assert(e.draws==1)
+        e.InfMap.prop_update_chunk(rag,vec(101))
+        pre() post()
+        e.InfMap.prop_update_chunk(rag,vec())
+        assert(rag.RenderOverride==old)
+        e.InfMap.prop_update_chunk(rag,vec(1))
+        rag.invalid=true
+        pre() post()
+        return e.draws==1
+    end)
+
+    check("Failed ragdoll overrides release the camera and restore only their own callback",function()
+        local e,rag,pre,post=ragdollFixture()
+        local replace=false
+        e.ErrorNoHalt=function(err) e.report=err end
+        rag.RenderOverride=function(self)
+            assert(not self.RenderOverride)
+            if replace then self.RenderOverride=noop end
+            error("test failure")
+        end
+        e.InfMap.prop_update_chunk(rag,vec(1))
+        local wrapper=rag.RenderOverride
+        pre() post()
+        assert(e.report:find("test failure") and not e.camera and rag.RenderOverride==wrapper)
+        replace,e.report=true,nil
+        pre() post()
+        return e.report:find("test failure") and not e.camera and rag.RenderOverride==noop
     end)
 end
 

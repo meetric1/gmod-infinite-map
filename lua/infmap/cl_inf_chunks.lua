@@ -11,9 +11,9 @@ local function skip_draw() end
 
 -- Queue new arrivals immediately and periodically drop stale entries.
 InfMap.all_ents = {}
-local listed = {}
+local listed, ragdolls = {}, {}
 local function queue_bounds(ent)
-	if listed[ent] then return end
+	if listed[ent] or ragdolls[ent] then return end
 	listed[ent] = true
 	InfMap.all_ents[#InfMap.all_ents + 1] = ent
 end
@@ -150,8 +150,8 @@ local function draw_debug_bounds(viewer_chunk)
 	render.DrawWireframeBox(Vector(), Angle(), -source_bounds - offset, source_bounds - offset, blue, true)
 end
 
--- A remote player can be culled at their engine position. Draw them here
--- only if the engine skipped them this pass.
+-- Source can cull players and ragdolls at their engine positions. Only
+-- draw them here if the engine skipped them this pass.
 local drawn = {}
 local function draw_remote_players(viewer_chunk)
 	for _, ply in ipairs(player.GetAll()) do
@@ -164,6 +164,29 @@ local function draw_remote_players(viewer_chunk)
 	end
 end
 
+-- A ragdoll derives its render bounds from the current pose and ignores
+-- SetRenderBoundsWS. Leave those bounds alone and use its translated view.
+local function draw_remote_ragdolls(viewer_chunk)
+	for ent, override in pairs(ragdolls) do
+		if not IsValid(ent) or ent.RenderOverride ~= override then
+			ragdolls[ent] = nil
+			continue
+		end
+		if drawn[ent] or ent:GetNoDraw() or ent:IsDormant() then continue end
+		if not ent.CHUNK_OFFSET or ent.CHUNK_OFFSET == viewer_chunk then continue end
+		if (ent:WorldSpaceCenter() - EyePos()):Dot(EyeAngles():Forward()) < -ent:BoundingRadius() then continue end
+
+		-- Outside an engine draw, DrawModel dispatches RenderOverride again.
+		-- Suppress that recursion only while running our own fallback.
+		ent.RenderOverride = nil
+		local ok, err = pcall(override, ent)
+		if IsValid(ent) and ragdolls[ent] == override and not ent.RenderOverride then
+			ent.RenderOverride = override
+		end
+		if not ok then ErrorNoHalt(err) end
+	end
+end
+
 hook.Add("PreDrawOpaqueRenderables", "infinite_player_render", function()
 	table.Empty(drawn)
 end)
@@ -172,15 +195,18 @@ hook.Add("PostPlayerDraw", "infinite_player_render", function(ply)
 	drawn[ply] = true
 end)
 
-hook.Add("PostDrawOpaqueRenderables", "infinite_player_render", function(depth, sky)
-	if depth or sky then return end
+hook.Add("PostDrawOpaqueRenderables", "infinite_player_render", function(depth, sky, sky3d)
+	-- On maps with a 2D skybox, sky can also be true for the main pass.
+	if depth or sky3d then return end
 	local viewer_chunk = LocalPlayer().CHUNK_OFFSET
 	if not viewer_chunk then return end
 	draw_remote_players(viewer_chunk)
+	draw_remote_ragdolls(viewer_chunk)
 	if debug_enabled:GetBool() then draw_debug_bounds(viewer_chunk) end
 end)
 
 local function restore_rendering(ent)
+	ragdolls[ent] = nil
 	-- nil means we never replaced the override. false means there was none.
 	if ent.ValidRenderOverride ~= nil then
 		ent.RenderOverride = ent.OldRenderOverride
@@ -200,10 +226,11 @@ local function restore_rendering(ent)
 	end
 end
 
-local function box_override(ent, offset)
+local function box_override(ent, offset, track_draw)
 	local draw_box, set_material = render.DrawBox, render.SetMaterial
 	local material
 	return function(self)
+		if track_draw then drawn[self] = true end
 		if not material then
 			local name = ent:GetMaterials()[1] or ent:GetMaterial()
 			if not name or #name == 0 then return end
@@ -214,9 +241,9 @@ local function box_override(ent, offset)
 	end
 end
 
-local function model_override(offset, is_player, has_override)
+local function model_override(offset, track_draw, has_override)
 	local start_3d, end_3d, eye_pos = cam.Start3D, cam.End3D, EyePos
-	if not is_player and not has_override then
+	if not track_draw and not has_override then
 		return function(self)
 			start_3d(eye_pos() - offset)
 			self:DrawModel()
@@ -224,19 +251,16 @@ local function model_override(offset, is_player, has_override)
 		end
 	end
 	return function(self)
-		if is_player then drawn[self] = true end
+		if track_draw then drawn[self] = true end
+		local draw = has_override and self.OldRenderOverride or self.DrawModel
 		start_3d(eye_pos() - offset)
-		if has_override then
-			self:OldRenderOverride()
-		else
-			self:DrawModel()
-		end
+		local ok, err = pcall(draw, self)
 		end_3d()
+		if not ok then ErrorNoHalt(err) end
 	end
 end
 
 local function set_remote_rendering(ent, relative_chunk)
-	queue_bounds(ent)
 	if ent:IsPlayer() then
 		-- Hide the physgun glow and beam across chunks.
 		ent.ORIGINAL_PHYSGUN_COLOR = ent.ORIGINAL_PHYSGUN_COLOR or ent:GetWeaponColor()
@@ -251,16 +275,24 @@ local function set_remote_rendering(ent, relative_chunk)
 
 	local distance_sqr = relative_chunk:LengthSqr()
 	local is_player = ent:IsPlayer()
+	local class = ent:GetClass()
+	local is_ragdoll = class == "prop_ragdoll" or class == "prop_ragdoll_attached"
 	if distance_sqr > max_draw_distance_sqr then
 		ent.RenderOverride = skip_draw
 	elseif distance_sqr > box_draw_distance_sqr and not is_player then
 		if ent:BoundingRadius() < 10 or ent:IsWeapon() then
 			ent.RenderOverride = skip_draw
 		else
-			ent.RenderOverride = box_override(ent, offset)
+			ent.RenderOverride = box_override(ent, offset, is_ragdoll)
 		end
 	else
-		ent.RenderOverride = model_override(offset, is_player, ent.ValidRenderOverride)
+		ent.RenderOverride = model_override(offset, is_player or is_ragdoll, ent.ValidRenderOverride)
+	end
+
+	if is_ragdoll then
+		ragdolls[ent] = ent.RenderOverride ~= skip_draw and ent.RenderOverride or nil
+	else
+		queue_bounds(ent)
 	end
 end
 

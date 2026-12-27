@@ -30,9 +30,9 @@ local function move_ragdoll(ent, pos)
 	end
 end
 
--- Vehicle:SetPos can leave the wheels in the previous chunk. The native
--- Teleport input moves the whole suspension with the chassis in one step.
-local function teleport_vehicle(point, ent, pos)
+-- Native Teleport moves the entire assembly in one step. SetPos can leave
+-- wheels behind or interpolate a ragdoll's bones across the whole map.
+local function teleport_assembly(point, ent, pos)
 	point:SetKeyValue("target", "!activator")
 	point:InfMap_SetPos(pos)
 	point:SetAngles(ent:GetAngles())
@@ -41,29 +41,29 @@ local function teleport_vehicle(point, ent, pos)
 	point:Input("Teleport", ent, ent)
 end
 
-local function move_vehicle(ent, pos)
+local function move_assembly(ent, pos, ragdoll)
 	local count = ent:GetPhysicsObjectCount()
 	if count <= 1 or ent:GetClass() == "prop_vehicle_airboat" then return false end
 
-	-- The group restores body zero (the chassis). A teleport can also reset
-	-- each wheel's linear velocity while leaving its spin intact.
-	local wheels = {}
-	for i = 1, count - 1 do
+	-- The group restores the chassis. For ragdolls, body zero is the pelvis
+	-- and has its own orientation and motion like every other bone.
+	local bodies = {}
+	for i = ragdoll and 0 or 1, count - 1 do
 		local body = ent:GetPhysicsObjectNum(i)
 		if IsValid(body) then
-			wheels[body] = {velocity = body:GetVelocity(), spin = body:GetAngleVelocity()}
+			bodies[body] = {velocity = body:GetVelocity(), spin = body:GetAngleVelocity()}
 		end
 	end
 
 	local point = ents.Create("point_teleport")
 	if not IsValid(point) then return false end
-	local ok, err = pcall(teleport_vehicle, point, ent, pos)
+	local ok, err = pcall(teleport_assembly, point, ent, pos)
 	if IsValid(point) then point:Remove() end
 	if not ok then ErrorNoHalt(err) end
 	if not IsValid(ent) then return true end
 	if ent:InfMap_GetPos():DistToSqr(pos) > 0.01 then return false end
 
-	for body, state in pairs(wheels) do
+	for body, state in pairs(bodies) do
 		if not IsValid(body) then continue end
 		if body:GetVelocity() ~= state.velocity then body:SetVelocity(state.velocity) end
 		if body:GetAngleVelocity() ~= state.spin then body:SetAngleVelocity(state.spin) end
@@ -80,13 +80,124 @@ local function move_to_local_position(ent, pos)
 	pos[2] = math.Clamp(pos[2], -source_bounds, source_bounds)
 	pos[3] = math.Clamp(pos[3], -source_bounds, source_bounds)
 
-	if ent:IsVehicle() and move_vehicle(ent, pos) then return end
-	if ent:IsRagdoll() then move_ragdoll(ent, pos) end
+	local ragdoll = ent:IsRagdoll()
+	if (ragdoll or ent:IsVehicle()) and move_assembly(ent, pos, ragdoll) then return end
+	if ragdoll then move_ragdoll(ent, pos) end
 	ent:InfMap_SetPos(pos)
 end
 
+-- The engine physgun traces in local coordinates. Bring a remote prop and
+-- its connected bodies into reach without changing their world positions.
+local function can_shift_prop(ent, chunk)
+	if not IsValid(ent) or ent:IsMarkedForDeletion() or ent.CHUNK_OFFSET ~= chunk then return false end
+	if ent:IsPlayerHolding() or IsValid(ent:GetParent()) or ent:IsVehicle() then return false end
+	if ent:IsPlayer() or ent:IsNPC() or ent:IsWeapon() or InfMap.filter_entities(ent) then return false end
+	if InfMap.disable_pickup[ent:GetClass()] or ent:GetMoveType() ~= MOVETYPE_VPHYSICS then return false end
+	if ent:GetPhysicsObjectCount() ~= 1 or not IsValid(ent:GetPhysicsObject()) then return false end
+
+	-- The world is not a valid entity and is omitted by get_all_constrained.
+	for _, link in pairs(constraint.GetTable(ent)) do
+		for i = 1, 6 do
+			if link["Ent" .. i] == game.GetWorld() then return false end
+		end
+	end
+	return true
+end
+
+local function shift_prop(ent, chunk)
+	local origin = ent.CHUNK_OFFSET
+	if not origin or origin == chunk then return false end
+	local delta = (origin - chunk) * (InfMap.chunk_size * 2)
+	local group = InfMap.get_all_constrained(ent)
+	local states = {}
+	for _, member in ipairs(group) do
+		if not can_shift_prop(member, origin) then return false end
+		local pos = member:InfMap_GetPos() + delta
+		if not InfMap.in_chunk(pos, source_bounds - member:BoundingRadius()) then return false end
+		local phys = member:GetPhysicsObject()
+		states[member] = {pos = pos, body = phys, velocity = phys:GetVelocity(),
+			spin = phys:GetAngleVelocity(), asleep = phys:IsAsleep()}
+	end
+
+	for _, member in ipairs(group) do
+		if not IsValid(member) then continue end
+		-- Clones can remain in the trace until deferred removal completes.
+		if member.CHUNK_CLONES then
+			for _, clone in pairs(member.CHUNK_CLONES) do
+				if IsValid(clone) then clone:SetNotSolid(true) end
+			end
+		end
+		InfMap.prop_update_chunk(member, chunk)
+		if IsValid(member) then move_to_local_position(member, states[member].pos) end
+	end
+	for _, state in pairs(states) do
+		local phys = state.body
+		if not IsValid(phys) then continue end
+		if phys:GetVelocity() ~= state.velocity then phys:SetVelocity(state.velocity) end
+		if phys:GetAngleVelocity() ~= state.spin then phys:SetAngleVelocity(state.spin) end
+		if state.asleep and not phys:IsAsleep() then phys:Sleep() end
+	end
+	return true
+end
+
+local physgun_range = GetConVar("physgun_maxrange")
+local aimed = {}
+hook.Add("PlayerDisconnected", "infmap_physgun_cleanup", function(ply)
+	aimed[ply] = nil
+end)
+
+hook.Add("SetupMove", "infmap_physgun_reach", function(ply, mv, cmd)
+	if not mv:KeyDown(IN_ATTACK) then
+		aimed[ply] = nil
+		return
+	end
+	if not ply.CHUNK_OFFSET or IsValid(carried[ply]) then return end
+	if not ply:Alive() or ply:InVehicle() then return end
+	local weapon = ply:GetActiveWeapon()
+	if not IsValid(weapon) or weapon:GetClass() ~= "weapon_physgun" then return end
+	local range = math.min(physgun_range and physgun_range:GetFloat() or 4096, source_bounds * 2)
+	if range <= 0 or InfMap.in_chunk(ply:InfMap_GetShootPos(), InfMap.chunk_size - range) then return end
+
+	local start = ply:GetShootPos()
+	local tr = util.TraceLine({start = start, endpos = start + cmd:GetViewAngles():Forward() * range,
+		mask = MASK_SHOT, filter = ply})
+	local ent = tr and tr.Entity
+	-- Holding fire may sweep onto a new target. Only try each target once
+	-- while the player keeps aiming at it, even when pickup is denied.
+	if aimed[ply] == ent then return end
+	aimed[ply] = ent
+	if not IsValid(ent) or not ent.CHUNK_OFFSET or ent.CHUNK_OFFSET == ply.CHUNK_OFFSET then return end
+	if ent.PhysgunDisabled or not ent:IsSolid() then return end
+	local original, staged = ent.CHUNK_OFFSET, ply.CHUNK_OFFSET
+	if not shift_prop(ent, staged) then return end
+
+	-- Leave pickup and permissions to the engine. Undo misses and denials.
+	timer.Simple(0, function()
+		if not IsValid(ent) or ent.CHUNK_OFFSET ~= staged or carried[ply] == ent then return end
+		if not ent:IsPlayerHolding() then shift_prop(ent, original) end
+	end)
+end)
+
+-- Frozen and stationary drops will not be handled by the mover scan.
+local function release_prop(ply, ent)
+	if not IsValid(ent) or not ent.CHUNK_OFFSET then return end
+	timer.Simple(0, function()
+		if not IsValid(ent) or not ent.CHUNK_OFFSET or ent:IsPlayerHolding() then return end
+		local pos = ent:InfMap_GetPos()
+		if InfMap.in_chunk(pos) then return end
+		local _, offset = InfMap.localize_vector(pos)
+		shift_prop(ent, ent.CHUNK_OFFSET + offset)
+	end)
+end
+
+hook.Add("PhysgunDrop", "infmap_physgun_release", release_prop)
+hook.Add("OnPhysgunFreeze", "infmap_physgun_release", function(_, _, ent, ply)
+	release_prop(ply, ent)
+end)
+
 local function restore_motion(ent, velocity, angles)
-	if not IsValid(ent) then return end
+	-- Ragdoll bodies already have their individual motion and pose.
+	if not IsValid(ent) or ent:IsRagdoll() then return end
 	local phys = ent:GetPhysicsObject()
 	local target = phys:IsValid() and phys or ent
 	if angles then target:SetAngles(angles) end
